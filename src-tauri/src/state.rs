@@ -154,6 +154,7 @@ mod kernel_selection_poll_tests {
                         raw: None,
                         latency_ms: None,
                         latency_at: None,
+                        server_dns: None,
                     }],
                 )?;
                 store.settings.auto_select = crate::domain::AutoSelectMode::Kernel;
@@ -222,6 +223,7 @@ mod kernel_selection_poll_tests {
                         raw: None,
                         latency_ms: None,
                         latency_at: None,
+                        server_dns: None,
                     }],
                 )?;
                 store.settings.core_type = "xray".into();
@@ -533,10 +535,42 @@ fn startup_error_is_bind_race(err: &crate::error::AppError) -> bool {
         || message.contains("failed to listen")
 }
 
+/// Run the v12 store migration (`AppStore::migrate_subscription_server_dns`)
+/// against each subscription's stored raw document, then persist the result.
+/// It re-reads the snapshots a v11 store already has on disk, so nodes of a
+/// private-domain airport start resolving on the first launch after the
+/// upgrade instead of at the next subscription refresh.
+fn backfill_subscription_server_dns(store: &mut AppStore, app_data_dir: &Path, store_path: &Path) {
+    let bodies: std::collections::HashMap<String, String> = store
+        .subscriptions
+        .iter()
+        .filter_map(|sub| {
+            crate::config::read_raw_subscription(app_data_dir, &sub.id)
+                .or_else(|| {
+                    match &sub.source {
+                        // Text/custom profiles may predate the snapshot file.
+                        crate::domain::SubscriptionSource::Text { content }
+                        | crate::domain::SubscriptionSource::Custom { content, .. } => {
+                            Some(content.clone())
+                        }
+                        _ => None,
+                    }
+                })
+                .map(|body| (sub.id.clone(), body))
+        })
+        .collect();
+    if store.migrate_subscription_server_dns(|id| bodies.get(id).cloned()) {
+        if let Err(error) = store.save(store_path) {
+            crate::app_log::warn("storage", format!("v12 迁移结果写入失败: {error}"));
+        }
+    }
+}
+
 impl AppState {
     pub fn load(app_data_dir: PathBuf, resource_dir: Option<PathBuf>) -> AppResult<Self> {
         let store_path = default_store_path(&app_data_dir);
-        let store = AppStore::load(&store_path, resource_dir.as_deref())?;
+        let mut store = AppStore::load(&store_path, resource_dir.as_deref())?;
+        backfill_subscription_server_dns(&mut store, &app_data_dir, &store_path);
         let mut runtime = Runtime::new();
         let status_cache = runtime.status(&store);
         Ok(Self {

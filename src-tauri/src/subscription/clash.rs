@@ -1,8 +1,8 @@
 //! Parse Clash YAML `proxies:` list into normalized [`ProxyNode`]s.
 
 use crate::domain::{
-    ParseResult, Protocol, ProtocolConfig, ProxyNode, ShadowTlsOpts, SkippedProxy,
-    SubscriptionFormat, TlsConfig, Transport,
+    is_ip_literal, ParseResult, Protocol, ProtocolConfig, ProxyNode, ServerDns, ShadowTlsOpts,
+    SkippedProxy, SubscriptionFormat, TlsConfig, Transport,
 };
 use crate::error::{AppError, AppResult};
 use crate::subscription::yaml_util::{
@@ -18,6 +18,10 @@ use serde_yaml::Value;
 /// (separated by `---`). `serde_yaml::from_str` rejects multi-document input,
 /// so iterate every document with the `Deserializer` and merge all `proxies`
 /// lists in document order.
+///
+/// The documents' proxy-server resolver declarations (`dns:` / `hosts:`) are
+/// read alongside and folded into every node whose server they cover — see
+/// [`ServerDnsDoc`].
 pub fn parse_clash_yaml(content: &str) -> AppResult<ParseResult> {
     let content = content.trim();
     if content.is_empty() {
@@ -25,11 +29,15 @@ pub fn parse_clash_yaml(content: &str) -> AppResult<ParseResult> {
     }
 
     let mut proxies: Vec<Value> = Vec::new();
+    let mut server_dns = ServerDnsDoc::default();
     for document in serde_yaml::Deserializer::from_str(content) {
         let root = Value::deserialize(document)
             .map_err(|e| AppError::SubscriptionParse(format!("invalid yaml: {e}")))?;
         if let Some(list) = extract_proxies_seq(&root) {
             proxies.extend(list.iter().cloned());
+        }
+        if let Some(map) = root.as_mapping() {
+            server_dns.absorb(map);
         }
     }
 
@@ -67,11 +75,217 @@ pub fn parse_clash_yaml(content: &str) -> AppResult<ParseResult> {
         return Err(AppError::NoProxies);
     }
 
+    server_dns.apply(nodes.iter_mut());
+
     Ok(ParseResult {
         nodes,
         skipped,
         format: SubscriptionFormat::ClashYaml,
     })
+}
+
+/// Proxy-server resolvers a Clash document declares outside `proxies:` —
+/// the parts that decide how node server hostnames resolve:
+///
+/// - `dns.proxy-server-nameserver`: resolvers for every proxy server;
+/// - `dns.proxy-server-nameserver-policy`: per-domain overrides;
+/// - top-level `hosts`: static addresses.
+///
+/// Airports that hand out private node hostnames (public DNS answers
+/// NXDOMAIN) rely on these, and Clash clients that keep the document's DNS
+/// section resolve them natively. Nodes carry the result as
+/// [`ProxyNode::server_dns`] so each generator can wire it into its core.
+#[derive(Debug, Default)]
+pub(crate) struct ServerDnsDoc {
+    nameservers: Vec<String>,
+    /// Pattern (as written, possibly several comma-separated) → resolvers,
+    /// in document order.
+    policy: Vec<(String, Vec<String>)>,
+    /// Lowercased domain key → address, in document order.
+    hosts: Vec<(String, String)>,
+}
+
+impl ServerDnsDoc {
+    /// Collect the declarations of one document. Rows that aren't usable
+    /// resolvers are ignored here; whether a resolver URL is usable is
+    /// decided by [`ServerDns::new`] once the applicable list is known.
+    fn absorb(&mut self, root: &serde_yaml::Mapping) {
+        if let Some(dns) = get_map(root, &["dns"]) {
+            if let Some(list) = get_str_list(dns, &["proxy-server-nameserver"]) {
+                self.nameservers.extend(list);
+            }
+            if let Some(policy) = get_map(dns, &["proxy-server-nameserver-policy"]) {
+                for (key, value) in policy {
+                    let Some(pattern) = value_to_string(key) else {
+                        continue;
+                    };
+                    let servers: Vec<String> = match value {
+                        Value::Sequence(items) => {
+                            items.iter().filter_map(value_to_string).collect()
+                        }
+                        other => value_to_string(other).into_iter().collect(),
+                    };
+                    if !servers.is_empty() {
+                        self.policy.push((pattern, servers));
+                    }
+                }
+            }
+        }
+        // Rows carrying an address can be pinned to a node's server.
+        if let Some(hosts) = get_map(root, &["hosts"]) {
+            for (key, value) in hosts {
+                let Some(domain) = value_to_string(key) else {
+                    continue;
+                };
+                let domain = normalize_hostname(&domain);
+                let addresses: Vec<String> = match value {
+                    Value::Sequence(items) => items.iter().filter_map(value_to_string).collect(),
+                    other => value_to_string(other).into_iter().collect(),
+                };
+                let Some(address) = addresses
+                    .into_iter()
+                    .map(|addr| addr.trim().to_string())
+                    .find(|addr| addr.parse::<std::net::IpAddr>().is_ok())
+                else {
+                    continue;
+                };
+                if !domain.is_empty() && !self.hosts.iter().any(|(seen, _)| seen == &domain) {
+                    self.hosts.push((domain, address));
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.nameservers.is_empty() && self.policy.is_empty() && self.hosts.is_empty()
+    }
+
+    /// Resolvers declared for `server`: those of its most specific policy
+    /// entry, else the document-wide list.
+    fn nameservers_for(&self, server: &str) -> Vec<String> {
+        let mut best: Option<(u16, &[String])> = None;
+        for (key, servers) in &self.policy {
+            // A key may list several patterns, comma-separated.
+            let score = key
+                .split(',')
+                .filter_map(|pattern| domain_key_specificity(pattern, server))
+                .max();
+            if let Some(score) = score {
+                if best.is_none_or(|(best_score, _)| score > best_score) {
+                    best = Some((score, servers));
+                }
+            }
+        }
+        best.map_or_else(|| self.nameservers.clone(), |(_, servers)| servers.to_vec())
+    }
+
+    fn host_for(&self, server: &str) -> Option<String> {
+        let mut best: Option<(u16, &String)> = None;
+        for (domain, address) in &self.hosts {
+            if let Some(score) = domain_key_specificity(domain, server) {
+                if best.is_none_or(|(best_score, _)| score > best_score) {
+                    best = Some((score, address));
+                }
+            }
+        }
+        best.map(|(_, address)| address.clone())
+    }
+
+    /// Fold the declarations into nodes: every node whose server is a
+    /// hostname takes the resolvers (and static address, if any) declared
+    /// for it. IP-literal servers have nothing to resolve and stay bare.
+    /// Returns how many nodes ended up carrying a hint.
+    pub(crate) fn apply<'a>(&self, nodes: impl Iterator<Item = &'a mut ProxyNode>) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let mut folded = 0;
+        for node in nodes.filter(|node| !is_ip_literal(&node.server)) {
+            let server = normalize_hostname(&node.server);
+            if server.is_empty() {
+                continue;
+            }
+            node.server_dns = ServerDns::new(self.nameservers_for(&server), self.host_for(&server));
+            folded += usize::from(node.server_dns.is_some());
+        }
+        folded
+    }
+}
+
+/// Read the proxy-server resolver declarations of a stored Clash document —
+/// the same read [`parse_clash_yaml`] performs, for nodes that were stored
+/// before the parser folded the result in (see
+/// `AppStore::migrate_subscription_server_dns`). `None` when the payload is
+/// not a Clash document or declares nothing.
+pub(crate) fn extract_server_dns(content: &str) -> Option<ServerDnsDoc> {
+    let mut doc = ServerDnsDoc::default();
+    for document in serde_yaml::Deserializer::from_str(content) {
+        let root = Value::deserialize(document).ok()?;
+        if let Some(map) = root.as_mapping() {
+            doc.absorb(map);
+        }
+    }
+    (!doc.is_empty()).then_some(doc)
+}
+
+fn normalize_hostname(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// How specifically a Clash domain key (a `proxy-server-nameserver-policy`
+/// entry, a `hosts` row) covers `server`; higher wins, `None` = no match.
+/// Follows mihomo's domain trie: `example.com` is exact, a leading `+.` adds
+/// the subdomains, a bare leading dot covers subdomains only, and a `*` label
+/// stands for exactly one label. More literal labels outrank wilder keys, and
+/// of two keys with the same labels the wildcard outranks the dot wildcard.
+/// Keys that can't be evaluated against a single hostname (`geosite:` /
+/// `rule-set:` references, misplaced wildcards) never match — the node then
+/// takes the document-wide resolver list.
+fn domain_key_specificity(key: &str, server: &str) -> Option<u16> {
+    let key = normalize_hostname(key);
+    let server = normalize_hostname(server);
+    let (key, plus) = match key.strip_prefix("+.") {
+        Some(rest) => (rest, true),
+        None => (key.as_str(), false),
+    };
+    let (key, dot) = match key.strip_prefix('.') {
+        Some(rest) => (rest, true),
+        None => (key, false),
+    };
+    let labels: Vec<&str> = key.split('.').collect();
+    if labels
+        .iter()
+        .any(|label| label.is_empty() || (label.contains(['*', '+', ':']) && *label != "*"))
+    {
+        return None;
+    }
+    let server_labels: Vec<&str> = server.split('.').collect();
+    if server_labels.iter().any(|label| label.is_empty()) {
+        return None;
+    }
+    let covers_tail = labels
+        .iter()
+        .rev()
+        .zip(server_labels.iter().rev())
+        .all(|(key, label)| *key == "*" || key == label);
+    if !covers_tail {
+        return None;
+    }
+    let same_depth = labels.len() == server_labels.len();
+    // The bare and `*.` forms cover the hostname itself only, the bare dot
+    // covers subdomains only.
+    let covers = match (same_depth, plus, dot) {
+        (true, _, false) => true,
+        (true, _, true) => plus,
+        (false, _, _) => plus || dot,
+    };
+    if !covers {
+        return None;
+    }
+    let literals = labels.iter().filter(|label| **label != "*").count();
+    let score =
+        (literals * 8 + usize::from(same_depth) * 4).saturating_sub(labels.len() - literals);
+    Some(score as u16)
 }
 
 /// mihomo-native proxy types this app does not model. Entries of these
@@ -114,6 +328,7 @@ fn rescue_unmodeled_entry(value: &Value, idx: usize) -> Option<ProxyNode> {
         raw: raw_entry_body(value),
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -185,6 +400,7 @@ fn parse_proxy_entry(value: &Value) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -1817,6 +2033,254 @@ proxies:
                 assert_eq!(*down_mbps, Some(100));
             }
             _ => panic!("expected hysteria2 config"),
+        }
+    }
+
+    // Airports hand out private node hostnames that only their own DNS
+    // answers; the document says so in `dns.proxy-server-nameserver` (with
+    // optional per-domain overrides). The parser must fold that into the
+    // nodes — dropping it left every such node dead at dial time (the
+    // "every anytls node times out" report: `lookup edge.node: NXDOMAIN`).
+    #[test]
+    fn folds_proxy_server_resolvers_into_nodes() {
+        let yaml = r#"
+mixed-port: 7890
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+  proxy-server-nameserver:
+    - udp://1.2.3.4:53
+  proxy-server-nameserver-policy:
+    edge.node:
+      - https://pb-dns.example.com:8443/dns-query/t0ken#DIRECT
+      - tcp://192.0.2.10:39321
+    +.other.example: tls://10.0.0.1
+proxies:
+  - {name: AT, type: anytls, server: edge.node, port: 22107, password: p}
+  - {name: BY-IP, type: anytls, server: 192.0.2.11, port: 22108, password: p}
+  - {name: DEFAULT, type: trojan, server: plain.example, port: 443, password: p}
+  - {name: WILD, type: trojan, server: a.other.example, port: 443, password: p}
+"#;
+        let result = parse_clash_yaml(yaml).unwrap();
+        let hint = |name: &str| {
+            result
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap_or_else(|| panic!("{name} parsed"))
+                .server_dns
+                .clone()
+        };
+
+        // The policy entry wins over the document-wide list, in the
+        // subscription's order and spelling (fragments included).
+        let at = hint("AT").expect("policy-covered server carries a hint");
+        assert_eq!(
+            at.nameservers,
+            vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken#DIRECT".to_string(),
+                "tcp://192.0.2.10:39321".to_string(),
+            ]
+        );
+        assert_eq!(at.host, None);
+        // IP-literal servers have nothing to resolve.
+        assert!(hint("BY-IP").is_none());
+        // No policy match → the document-wide list.
+        assert_eq!(
+            hint("DEFAULT").unwrap().nameservers,
+            vec!["udp://1.2.3.4:53".to_string()]
+        );
+        // `+.suffix` covers the domain and its subdomains.
+        assert_eq!(
+            hint("WILD").unwrap().nameservers,
+            vec!["tls://10.0.0.1".to_string()]
+        );
+    }
+
+    #[test]
+    fn pins_hosts_rows_naming_node_servers() {
+        let yaml = r#"
+hosts:
+  edge.node: 192.0.2.11
+  'example.com':
+    - 1.1.1.1
+    - not-an-ip
+  unrelated.example: 9.9.9.9
+  '*.wild.example': 2.2.2.2
+proxies:
+  - {name: A, type: anytls, server: Edge.Node., port: 1, password: p}
+  - {name: B, type: anytls, server: example.com, port: 1, password: p}
+  - {name: C, type: anytls, server: x.wild.example, port: 1, password: p}
+  - {name: D, type: anytls, server: y.x.wild.example, port: 1, password: p}
+"#;
+        let result = parse_clash_yaml(yaml).unwrap();
+        let by_name = |name: &str| result.nodes.iter().find(|node| node.name == name).unwrap();
+        // Hostname comparison is case-insensitive and ignores the root dot.
+        assert_eq!(
+            by_name("A").server_dns.as_ref().unwrap().host.as_deref(),
+            Some("192.0.2.11")
+        );
+        // A list value yields its first real address.
+        assert_eq!(
+            by_name("B").server_dns.as_ref().unwrap().host.as_deref(),
+            Some("1.1.1.1")
+        );
+        // Wildcard rows match like mihomo's: one label, no deeper.
+        assert_eq!(
+            by_name("C").server_dns.as_ref().unwrap().host.as_deref(),
+            Some("2.2.2.2")
+        );
+        assert!(by_name("D").server_dns.is_none());
+        for node in &result.nodes {
+            assert!(node
+                .server_dns
+                .as_ref()
+                .is_none_or(|dns| dns.nameservers.is_empty()));
+        }
+    }
+
+    #[test]
+    fn declarations_without_usable_resolvers_leave_nodes_bare() {
+        let yaml = r#"
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+  proxy-server-nameserver: [system, "dhcp://en0", "garbage://x", "tcp://1.2.3.4:0"]
+proxies:
+  - {name: A, type: anytls, server: edge.node, port: 1, password: p}
+"#;
+        let result = parse_clash_yaml(yaml).unwrap();
+        // Nothing a core could dial → no hint, the node resolves through the
+        // app's own DNS settings like any other.
+        assert!(result.nodes[0].server_dns.is_none());
+    }
+
+    #[test]
+    fn plain_documents_declare_no_server_resolvers() {
+        let yaml =
+            "proxies:\n  - {name: A, type: anytls, server: edge.node, port: 1, password: p}\n";
+        let result = parse_clash_yaml(yaml).unwrap();
+        assert!(result.nodes[0].server_dns.is_none());
+        assert!(extract_server_dns(yaml).is_none());
+        assert!(extract_server_dns("vless://uuid@example.com:443?security=tls#x").is_none());
+    }
+
+    #[test]
+    fn server_resolvers_are_read_across_documents() {
+        let yaml = "dns:\n  proxy-server-nameserver: [tcp://1.2.3.4:53]\n---\nproxies:\n  - {name: A, type: anytls, server: edge.node, port: 1, password: p}\n";
+        let result = parse_clash_yaml(yaml).unwrap();
+        assert_eq!(
+            result.nodes[0].server_dns.as_ref().unwrap().nameservers,
+            vec!["tcp://1.2.3.4:53".to_string()]
+        );
+    }
+
+    #[test]
+    fn policy_keys_follow_mihomo_domain_matching() {
+        let resolvers = |policy: &str, server: &str| {
+            let yaml = format!(
+                "dns:\n  proxy-server-nameserver:\n    - tcp://9.9.9.9:53\n  proxy-server-nameserver-policy:\n{policy}\nproxies:\n  - {{name: A, type: anytls, server: {server}, port: 1, password: p}}\n"
+            );
+            let result = parse_clash_yaml(&yaml).unwrap();
+            result.nodes[0]
+                .server_dns
+                .clone()
+                .map(|dns| dns.nameservers)
+                .unwrap_or_default()
+        };
+        let of = |ip: &str| vec![format!("tcp://{ip}:53")];
+        // No entry covers the server → the document-wide list.
+        assert_eq!(
+            resolvers("    other.example: [tcp://1.1.1.1:53]\n", "a.example"),
+            of("9.9.9.9")
+        );
+        // Exact beats `+.`.
+        assert_eq!(
+            resolvers(
+                "    '+.example': [tcp://2.2.2.2:53]\n    a.example: [tcp://1.1.1.1:53]\n",
+                "a.example"
+            ),
+            of("1.1.1.1")
+        );
+        assert_eq!(
+            resolvers("    '+.example': [tcp://2.2.2.2:53]\n", "a.example"),
+            of("2.2.2.2")
+        );
+        // `*.` stands for exactly one label, the hostname's own included.
+        assert_eq!(
+            resolvers("    '*.example': [tcp://3.3.3.3:53]\n", "a.example"),
+            of("3.3.3.3")
+        );
+        assert_eq!(
+            resolvers("    '*.example': [tcp://3.3.3.3:53]\n", "example"),
+            of("9.9.9.9")
+        );
+        assert_eq!(
+            resolvers("    '*.example': [tcp://3.3.3.3:53]\n", "b.a.example"),
+            of("9.9.9.9")
+        );
+        // Against `+.` the wildcard key is the more specific match, as in
+        // mihomo's trie.
+        assert_eq!(
+            resolvers(
+                "    '*.example': [tcp://3.3.3.3:53]\n    '+.example': [tcp://2.2.2.2:53]\n",
+                "a.example"
+            ),
+            of("3.3.3.3")
+        );
+        // A bare leading dot covers subdomains only.
+        assert_eq!(
+            resolvers("    '.example': [tcp://4.4.4.4:53]\n", "b.a.example"),
+            of("4.4.4.4")
+        );
+        assert_eq!(
+            resolvers("    '.example': [tcp://4.4.4.4:53]\n", "example"),
+            of("9.9.9.9")
+        );
+        assert_eq!(
+            resolvers("    '+.example': [tcp://2.2.2.2:53]\n", "b.a.example"),
+            of("2.2.2.2")
+        );
+        // Wildcards may sit at any label; more literal labels win.
+        assert_eq!(
+            resolvers("    'b.*.example': [tcp://5.5.5.5:53]\n", "b.a.example"),
+            of("5.5.5.5")
+        );
+        assert_eq!(
+            resolvers("    'b.*.example': [tcp://5.5.5.5:53]\n", "c.a.example"),
+            of("9.9.9.9")
+        );
+        assert_eq!(
+            resolvers(
+                "    '*.example': [tcp://3.3.3.3:53]\n    'b.*.example': [tcp://5.5.5.5:53]\n",
+                "b.a.example"
+            ),
+            of("5.5.5.5")
+        );
+        // A key may list several patterns.
+        assert_eq!(
+            resolvers(
+                "    'other.example,+.example': [tcp://6.6.6.6:53]\n",
+                "b.a.example"
+            ),
+            of("6.6.6.6")
+        );
+        // Keys that can't be evaluated against one hostname never match.
+        for pattern in [
+            "geosite:cn",
+            "rule-set:private",
+            "a.*b.example",
+            "a+.example",
+            "*.a.example",
+        ] {
+            assert_eq!(
+                resolvers(
+                    &format!("    '{pattern}': [tcp://7.7.7.7:53]\n"),
+                    "a.example"
+                ),
+                of("9.9.9.9"),
+                "{pattern}"
+            );
         }
     }
 }

@@ -18,12 +18,15 @@
 //! Clash path uses **unified delay** (like mihomo / FlClash): probe twice and
 //! report the second RTT so handshake / cold-connect bias is reduced.
 
-use crate::api::ClashApi;
+use crate::api::{ClashApi, UnifiedDelay};
 use crate::config::outbound_tag;
-use crate::domain::ProxyNode;
+use crate::domain::{is_ip_literal, ProxyNode, ServerDns};
 use crate::error::AppResult;
+use crate::services::node_dns;
+use crate::services::unified_delay;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -284,6 +287,7 @@ fn spawn_probe_task(
         let id = node.id.clone();
         let name = node.name.clone();
         let server = node.server.clone();
+        let server_dns = node.server_dns.clone();
         let port = node.port;
         let tag = outbound_tag(&node);
         // Through-kernel delay is the only meaningful health signal for TCP
@@ -330,7 +334,7 @@ fn spawn_probe_task(
                 )
                 .await
             } else {
-                probe_tcp(id, name, &server, port, timeout_ms).await
+                probe_tcp(id, name, &server, port, server_dns, timeout_ms).await
             }
         })
         .await;
@@ -460,65 +464,99 @@ async fn probe_clash(
     timeout_ms: u64,
 ) -> LatencyResult {
     let tested_at = now_secs();
-    // Unified delay: two sequential URL tests; prefer the second (warm path).
-    // Mirrors mihomo `unified-delay` / FlClash default.
-    let result = tokio::task::spawn_blocking(move || {
-        let first = api.delay(&tag, &probe_url, timeout_ms);
-        let second = api.delay(&tag, &probe_url, timeout_ms);
-        match (first, second) {
-            (_, Ok(ms2)) => Ok(ms2),
-            (Ok(ms1), Err(_)) => Ok(ms1),
-            (Err(e1), Err(e2)) => Err(format!("{e1}; retry: {e2}")),
+    let measured = match &api.unified {
+        // sing-box: every delay-API call opens a fresh connection, so the
+        // app sends the two requests over one itself, through the lane.
+        Some(UnifiedDelay::Lane(lane)) => {
+            unified_delay::measure(lane, &tag, &probe_url, Duration::from_millis(timeout_ms)).await
         }
-    })
-    .await;
+        // mihomo with `unified-delay`: its API already answers with the
+        // warm request, one call is the whole measurement.
+        Some(UnifiedDelay::Core) => tokio::task::spawn_blocking(move || {
+            api.delay(&tag, &probe_url, timeout_ms)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("join: {e}"))),
+        // Custom profile — whether the core reports unified delay is not
+        // known: two URL tests, the second preferred, as before.
+        None => tokio::task::spawn_blocking(move || {
+            let first = api.delay(&tag, &probe_url, timeout_ms);
+            let second = api.delay(&tag, &probe_url, timeout_ms);
+            match (first, second) {
+                (_, Ok(ms2)) => Ok(ms2),
+                (Ok(ms1), Err(_)) => Ok(ms1),
+                (Err(e1), Err(e2)) => Err(format!("{e1}; retry: {e2}")),
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("join: {e}"))),
+    };
 
-    match result {
-        Ok(Ok(ms)) => LatencyResult {
-            id,
-            name,
-            latency_ms: Some(ms),
-            error: None,
-            tested_at,
-            method: "clash_api".into(),
-        },
-        Ok(Err(e)) => LatencyResult {
-            id,
-            name,
-            latency_ms: None,
-            error: Some(e),
-            tested_at,
-            method: "clash_api".into(),
-        },
-        Err(e) => LatencyResult {
-            id,
-            name,
-            latency_ms: None,
-            error: Some(format!("join: {e}")),
-            tested_at,
-            method: "clash_api".into(),
-        },
+    let (latency_ms, error) = match measured {
+        Ok(ms) => (Some(ms), None),
+        Err(e) => (None, Some(e)),
+    };
+    LatencyResult {
+        id,
+        name,
+        latency_ms,
+        error,
+        tested_at,
+        method: "clash_api".into(),
     }
 }
 
+/// Direct TCP handshake with the node's server. A server named by a hostname
+/// its subscription declares resolvers for (`ProxyNode::server_dns`) is
+/// resolved through those first — the system resolver has never heard of an
+/// airport's private names — and through the system resolver only when they
+/// don't answer. The reported time is the handshake alone, never the lookup.
 async fn probe_tcp(
     id: String,
     name: String,
     server: &str,
     port: u16,
+    server_dns: Option<ServerDns>,
     timeout_ms: u64,
 ) -> LatencyResult {
     let tested_at = now_secs();
-    let addr = format!("{server}:{port}");
-    let start = Instant::now();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
-    match timeout(
-        Duration::from_millis(timeout_ms),
-        TcpStream::connect(addr.as_str()),
-    )
-    .await
-    {
-        Ok(Ok(_stream)) => {
+    let mut lookup_note: Option<String> = None;
+    let addresses = match &server_dns {
+        Some(hint) if !is_ip_literal(server) => {
+            // The rest of the budget stays for the handshake and, should the
+            // resolvers stay silent, the system-resolver fallback.
+            let budget = deadline
+                .saturating_duration_since(Instant::now())
+                .mul_f64(0.6);
+            match node_dns::resolve_with_hint(hint, server, budget).await {
+                Some(addresses) => Some(addresses),
+                None => {
+                    lookup_note = Some("subscription resolvers gave no address".into());
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let start = Instant::now();
+    let connected = match addresses {
+        Some(addresses) => connect_each(&addresses, port, deadline).await,
+        None => {
+            let addr = format!("{server}:{port}");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match timeout(remaining, TcpStream::connect(addr.as_str())).await {
+                Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timeout".into()),
+            }
+        }
+    };
+    match connected {
+        Ok(_stream) => {
             let ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
             LatencyResult {
                 id,
@@ -529,23 +567,45 @@ async fn probe_tcp(
                 method: "tcp".into(),
             }
         }
-        Ok(Err(e)) => LatencyResult {
-            id,
-            name,
-            latency_ms: None,
-            error: Some(e.to_string()),
-            tested_at,
-            method: "tcp".into(),
-        },
-        Err(_) => LatencyResult {
-            id,
-            name,
-            latency_ms: None,
-            error: Some("timeout".into()),
-            tested_at,
-            method: "tcp".into(),
-        },
+        Err(mut error) => {
+            if let Some(note) = lookup_note {
+                error = format!("{error} ({note})");
+            }
+            LatencyResult {
+                id,
+                name,
+                latency_ms: None,
+                error: Some(error),
+                tested_at,
+                method: "tcp".into(),
+            }
+        }
     }
+}
+
+/// Handshake with the first of `addresses` that accepts. Each gets an equal
+/// share of what is left of `deadline`, so one black-holing address can't
+/// starve the others.
+async fn connect_each(
+    addresses: &[IpAddr],
+    port: u16,
+    deadline: Instant,
+) -> Result<TcpStream, String> {
+    let mut last = "no address".to_string();
+    for (index, address) in addresses.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let share = remaining / u32::try_from(addresses.len() - index).unwrap_or(1);
+        let attempt = TcpStream::connect(SocketAddr::new(*address, port));
+        match timeout(share, attempt).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last = e.to_string(),
+            Err(_) => last = "timeout".into(),
+        }
+    }
+    Err(last)
 }
 
 fn now_secs() -> i64 {
@@ -600,6 +660,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 
@@ -646,6 +707,53 @@ mod tests {
         assert_eq!(results[0].method, "clash_api");
     }
 
+    // With a probe lane attached (sing-box), the app measures the unified
+    // delay itself through it: the warm request is the number, and the
+    // result still counts as a real measurement — never as a TCP ping, which
+    // the store would never let overwrite one.
+    #[tokio::test]
+    async fn a_probe_lane_reports_the_warm_request_as_a_real_latency() {
+        use crate::api::{UnifiedDelay, UnifiedLane};
+        use crate::domain::Protocol;
+        use crate::services::unified_delay::test_support::fake_lane;
+        use base64::Engine as _;
+        use std::time::Duration;
+
+        let (port, seen) = fake_lane(Duration::from_millis(200), Duration::from_millis(20), false);
+        let clash = ClashApi::new("127.0.0.1", 1, "secret").with_unified_delay(UnifiedDelay::Lane(
+            UnifiedLane {
+                port,
+                secret: "s3cret".into(),
+            },
+        ));
+
+        let nodes = vec![node(Protocol::Shadowsocks)];
+        let results = probe_nodes(
+            &nodes,
+            Some(2_000),
+            Some(1),
+            Some(clash),
+            "http://probe.invalid/generate_204".into(),
+        )
+        .await
+        .unwrap();
+
+        let ms = results[0].latency_ms.expect("the lane answered");
+        assert!(
+            ms < 120,
+            "the first request's wait leaked into the number: {ms}ms"
+        );
+        assert_eq!(results[0].method, "clash_api");
+        // Both requests left through the node's own account.
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:s3cret", outbound_tag(&nodes[0])))
+        );
+        let authorization = seen.authorization.lock().unwrap().clone();
+        assert_eq!(authorization, vec![expected.clone(), expected]);
+    }
+
     // Without the clash API (core stopped / custom profiles / Xray), TCP
     // protocols fall back to the direct-TCP probe — still the raw signal,
     // but the only one available.
@@ -657,6 +765,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results[0].method, "tcp");
+    }
+
+    // A server named by a hostname only the subscription's resolvers know
+    // used to fail every ping: the system resolver answers NXDOMAIN. It is
+    // now resolved through them, and only the handshake is timed.
+    #[tokio::test]
+    async fn ping_resolves_private_server_names_through_the_subscription_resolvers() {
+        use crate::domain::Protocol;
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resolver_port = node_dns::fake_resolver(
+            Arc::clone(&asked),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        )
+        .await;
+        let node_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_port = node_server.local_addr().unwrap().port();
+        tokio::spawn(async move { while (node_server.accept().await).is_ok() {} });
+
+        let mut hinted = node(Protocol::Hysteria2);
+        hinted.protocol = Protocol::Shadowsocks;
+        hinted.server = "edge.node".into();
+        hinted.port = node_port;
+        hinted.server_dns = ServerDns::new(vec![format!("tcp://127.0.0.1:{resolver_port}")], None);
+
+        let results = ping_nodes(&[hinted], Some(3000), Some(1)).await.unwrap();
+        assert_eq!(results[0].method, "tcp");
+        assert_eq!(results[0].error, None);
+        let ms = results[0].latency_ms.expect("handshake measured");
+        assert!(
+            ms < 1000,
+            "only the handshake is timed, not the lookup: {ms}ms"
+        );
+    }
+
+    // When the subscription's resolvers give no address the system resolver
+    // still gets its chance, and a failure names both.
+    #[tokio::test]
+    async fn ping_falls_back_to_the_system_resolver_and_names_both_failures() {
+        use crate::domain::Protocol;
+        let mut hinted = node(Protocol::Hysteria2);
+        hinted.protocol = Protocol::Shadowsocks;
+        hinted.server = "no-such-host.invalid".into();
+        hinted.port = 1;
+        hinted.server_dns = ServerDns::new(vec!["tcp://127.0.0.1:1".into()], None);
+
+        let results = ping_nodes(&[hinted], Some(3000), Some(1)).await.unwrap();
+        assert_eq!(results[0].method, "tcp");
+        assert!(results[0].latency_ms.is_none());
+        let error = results[0].error.clone().unwrap_or_default();
+        assert!(
+            error.contains("subscription resolvers gave no address"),
+            "{error}"
+        );
+    }
+
+    // A real node of an airport that names its servers by a private hostname
+    // and resolves it only through its own resolver. No real airport belongs
+    // in the repository, so the three facts come from the environment:
+    // `SATELITE_LIVE_PING_HOST=<hostname> SATELITE_LIVE_PING_PORT=<port>
+    //  SATELITE_LIVE_PING_RESOLVER=<dns server url>
+    //  cargo test --lib live_ping -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_ping_reaches_a_private_domain_node() {
+        use crate::domain::Protocol;
+        let required = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("{name} must describe the node to ping"))
+        };
+        let host = required("SATELITE_LIVE_PING_HOST");
+        let port: u16 = required("SATELITE_LIVE_PING_PORT")
+            .parse()
+            .expect("SATELITE_LIVE_PING_PORT is a port number");
+        let resolver = required("SATELITE_LIVE_PING_RESOLVER");
+
+        let mut hinted = node(Protocol::Hysteria2);
+        hinted.protocol = Protocol::Shadowsocks;
+        hinted.server = host.clone();
+        hinted.port = port;
+        hinted.server_dns = ServerDns::new(vec![resolver], None);
+
+        let results = ping_nodes(&[hinted], Some(5000), Some(1)).await.unwrap();
+        assert_eq!(results[0].method, "tcp");
+        let error = results[0].error.clone();
+        assert_eq!(error, None);
+        println!("live ping {host}:{port} -> {:?} ms", results[0].latency_ms);
     }
 
     // Without a running core there is no way to speak QUIC-only protocols at
@@ -804,5 +997,288 @@ mod tests {
     fn failures_use_shorter_cache_ttl() {
         assert_eq!(cache_ttl(&result(Some(1))), CACHE_TTL);
         assert_eq!(cache_ttl(&result(None)), FAILURE_CACHE_TTL);
+    }
+
+    // Real everything, opt-in only. `SATELITE_LIVE_DATA_DIR=<the app's data
+    // dir>` is merely read — the store file is copied to a scratch dir first
+    // — its nodes are generated into a sing-box config with a probe lane, the
+    // bundled core is started on scratch ports (no TUN, loopback only), and
+    // every node is measured both ways: the cold way (the delay API) and the
+    // unified way (the lane). Both numbers are printed per node to compare
+    // with a Clash client; asserted is only that the lane works and that the
+    // traffic really went through it.
+    // `cargo test --lib live_unified_delay -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_unified_delay_lane_reports_warm_numbers() {
+        use crate::api::UnifiedLane;
+        use crate::core::CoreKind;
+        use crate::domain::Protocol;
+        use std::path::PathBuf;
+        use std::process::{Child, Command, Stdio};
+
+        /// Scratch copy of the store: gone when the test ends, however it ends.
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Core(Option<Child>);
+        impl Drop for Core {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let data_dir =
+            PathBuf::from(std::env::var("SATELITE_LIVE_DATA_DIR").expect("SATELITE_LIVE_DATA_DIR"));
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "satelite-unified-delay-live-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&scratch.0);
+        std::fs::create_dir_all(scratch.0.join("config")).unwrap();
+        std::fs::copy(
+            data_dir.join("data").join("store.json"),
+            scratch.0.join("store.json"),
+        )
+        .expect("store.json in the data dir");
+
+        let store = crate::storage::AppStore::load(&scratch.0.join("store.json"), None)
+            .expect("load the store copy");
+        let nodes: Vec<ProxyNode> = store
+            .enabled_nodes()
+            .into_iter()
+            .filter(|node| CoreKind::SingBox.supports_node(node))
+            .collect();
+        let measured: Vec<ProxyNode> = nodes
+            .iter()
+            .filter(|node| node.protocol == Protocol::AnyTls)
+            .take(12)
+            .cloned()
+            .collect();
+        assert!(
+            !measured.is_empty(),
+            "the store has no anytls nodes to measure"
+        );
+
+        const MIXED: u16 = 2180;
+        const API: u16 = 19099;
+        let lane_port = loop {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            if port != MIXED && port != API {
+                break port;
+            }
+        };
+        let bin = crate::core::find_bundled_core(None, CoreKind::SingBox)
+            .expect("bundled sing-box binary — run the fetch-bundled-core script");
+        let mut opts = crate::runtime::build_options(&store, "live-secret".into());
+        opts.mixed_port = MIXED;
+        opts.api_port = API;
+        opts.allow_lan = false;
+        opts.tun_enabled = false;
+        opts.sidecar = None;
+        opts.probe = Some(crate::config::ProbeLane {
+            port: lane_port,
+            secret: "lane-secret".into(),
+        });
+        let built = crate::config::build_singbox_config(&nodes, &opts).expect("build");
+        let path = scratch.0.join("config").join("active.json");
+        std::fs::write(&path, built.value.to_string()).unwrap();
+
+        let check = Command::new(&bin)
+            .args(["check", "-c"])
+            .arg(&path)
+            .output()
+            .expect("spawn sing-box");
+        assert!(
+            check.status.success(),
+            "sing-box check failed:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let mut core = Core(Some(
+            Command::new(&bin)
+                .args(["run", "-c"])
+                .arg(&path)
+                .current_dir(&scratch.0)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn sing-box run"),
+        ));
+        let api = ClashApi::new("127.0.0.1", API, "live-secret").with_unified_delay(
+            UnifiedDelay::Lane(UnifiedLane {
+                port: lane_port,
+                secret: "lane-secret".into(),
+            }),
+        );
+        let mut ready = false;
+        let mut died = None;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(status) = core.0.as_mut().unwrap().try_wait().unwrap() {
+                let output = core.0.take().unwrap().wait_with_output().unwrap();
+                let logs = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                died = Some(format!("sing-box exited with {status}:\n{}", tail(&logs)));
+                break;
+            }
+            if api.health_ok() && std::net::TcpStream::connect(("127.0.0.1", lane_port)).is_ok() {
+                ready = true;
+                break;
+            }
+        }
+        assert!(
+            ready,
+            "{}",
+            died.unwrap_or_else(|| "core not ready in 10s".into())
+        );
+
+        let probe_url = store.settings.probe_url.clone();
+        let mut cold = Vec::new();
+        for node in &measured {
+            let tag = outbound_tag(node);
+            let (api, url) = (api.clone(), probe_url.clone());
+            cold.push(
+                tokio::task::spawn_blocking(move || {
+                    api.delay(&tag, &url, 5000)
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap()
+                .ok(),
+            );
+        }
+        // While the lane probes run, watch what the core reports. Raw
+        // snapshots list each probe as an ordinary connection; what the app
+        // parses must not contain any, or the connection journal would file
+        // every speed test as a failed request of the node it measured.
+        let raw_probes = Arc::new(AtomicUsize::new(0));
+        let reported_probes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (api, stop, raw_probes, reported_probes) = (
+                api.clone(),
+                Arc::clone(&stop),
+                Arc::clone(&raw_probes),
+                Arc::clone(&reported_probes),
+            );
+            std::thread::spawn(move || {
+                // What the core itself says, straight off the socket.
+                let fetch_raw = || -> Option<serde_json::Value> {
+                    let text = ureq::get(&format!("{}/connections", api.base))
+                        .set("Authorization", &format!("Bearer {}", api.secret))
+                        .timeout(Duration::from_secs(2))
+                        .call()
+                        .ok()?
+                        .into_string()
+                        .ok()?;
+                    serde_json::from_str(&text).ok()
+                };
+                while !stop.load(Ordering::SeqCst) {
+                    if let Some(raw) = fetch_raw() {
+                        let count = raw["connections"].as_array().map_or(0, |list| {
+                            list.iter()
+                                .filter(|c| {
+                                    c["metadata"]["type"]
+                                        .as_str()
+                                        .is_some_and(|t| t.ends_with("/probe-in"))
+                                })
+                                .count()
+                        });
+                        raw_probes.fetch_add(count, Ordering::SeqCst);
+                    }
+                    if let Ok(snapshot) = api.list_connections() {
+                        reported_probes.fetch_add(
+                            snapshot
+                                .connections
+                                .iter()
+                                .filter(|c| c.rule.starts_with("inbound=probe-in"))
+                                .count(),
+                            Ordering::SeqCst,
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            })
+        };
+        let unified = probe_nodes(
+            &measured,
+            Some(5000),
+            Some(4),
+            Some(api.clone()),
+            probe_url.clone(),
+        )
+        .await
+        .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        watcher.join().unwrap();
+        let (raw_probes, reported_probes) = (
+            raw_probes.load(Ordering::SeqCst),
+            reported_probes.load(Ordering::SeqCst),
+        );
+        println!("unified-delay  probe connections seen while testing: core reports {raw_probes}, app reports {reported_probes}");
+        assert_eq!(
+            reported_probes, 0,
+            "probe traffic reached the app's connection list"
+        );
+        assert!(
+            raw_probes > 0,
+            "the core listed no probe connection — the filter check proved nothing"
+        );
+
+        let show = |ms: Option<u32>| ms.map_or("-".into(), |ms| ms.to_string());
+        for ((node, cold), warm) in measured.iter().zip(&cold).zip(&unified) {
+            println!(
+                "unified-delay  {:<24}  delay API (cold) {:>5}  lane (unified) {:>5}",
+                node.name,
+                show(*cold),
+                show(warm.latency_ms)
+            );
+        }
+
+        let mut child = core.0.take().unwrap();
+        child.kill().unwrap();
+        let output = child.wait_with_output().unwrap();
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // One `inbound connection to` line per accepted connection: exactly
+        // one per node means the second request rode on the first one's.
+        let lane_connections = logs
+            .lines()
+            .filter(|line| line.contains("probe-in") && line.contains("inbound connection to"))
+            .count();
+        println!("unified-delay  connections opened to the lane: {lane_connections}");
+        if let Some(first) = logs
+            .lines()
+            .find(|line| line.contains("probe-in") && line.contains("inbound connection to"))
+        {
+            println!("unified-delay  first lane log line: {first}");
+        }
+        assert!(
+            unified.iter().any(|result| result.latency_ms.is_some()),
+            "the lane produced no number at all"
+        );
+        assert_eq!(
+            lane_connections,
+            measured.len(),
+            "one connection per node — a second one means the warm request was measured cold"
+        );
+    }
+
+    fn tail(text: &str) -> &str {
+        let start = text.char_indices().rev().nth(1500).map_or(0, |(at, _)| at);
+        &text[start..]
     }
 }

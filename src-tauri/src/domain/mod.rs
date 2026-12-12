@@ -2,6 +2,7 @@ mod chain;
 mod dns;
 mod node;
 mod rule;
+mod server_dns;
 mod settings;
 mod subscription;
 
@@ -18,5 +19,6 @@ pub use rule::{
     BUILTIN_REMOTE_RULE_SETS, BUILTIN_SET_ID, BUILTIN_SET_NAME, GENERAL_SET_ID, GENERAL_SET_NAME,
     LEGACY_BUILTIN_REMOTE_IDS,
 };
+pub use server_dns::{is_ip_literal, parse_dns_server_url, DnsServerSpec, DnsTransport, ServerDns};
 pub use settings::*;
 pub use subscription::*;

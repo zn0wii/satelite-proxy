@@ -18,10 +18,12 @@ use crate::config::builder::{
     resolve_selected_tag, rule_set_is_empty_for_config, smart_pool_tags, BuildOptions,
 };
 use crate::config::punycode::to_ascii_domain;
+use crate::config::server_dns::{mihomo_resolver_url, server_hostname};
 use crate::core::kind::CoreKind;
 use crate::domain::{
-    DnsAction, DomainMatcher, OutboundMode, Protocol, ProtocolConfig, ProxyNode, Rule, RuleSet,
-    RuleSetDnsStrategy, RuleSetStrategy, RuleTarget, RuleType, Transport, DOMESTIC_DNS_POOL,
+    parse_dns_server_url, DnsAction, DomainMatcher, OutboundMode, Protocol, ProtocolConfig,
+    ProxyNode, Rule, RuleSet, RuleSetDnsStrategy, RuleSetStrategy, RuleTarget, RuleType, Transport,
+    DOMESTIC_DNS_POOL,
 };
 use crate::error::{AppError, AppResult};
 use serde_yaml::{Mapping, Value as Yaml};
@@ -239,6 +241,10 @@ pub fn build_mihomo_config(
     // the MATCH final expresses directly.
     root.insert(str_yaml("mode"), str_yaml("rule"));
     root.insert(str_yaml("log-level"), str_yaml("info"));
+    // Delay tests report the second of two requests over one connection
+    // (what FlClash and the other Clash clients show); the first request's
+    // handshakes are left out of the number.
+    root.insert(str_yaml("unified-delay"), Yaml::Bool(true));
     // mihomo honors this switch (unlike some derivatives): `strict` resolves
     // the process only when a rule needs it, `off` disables PROCESS rules.
     root.insert(
@@ -255,7 +261,12 @@ pub fn build_mihomo_config(
     }
     root.insert(
         str_yaml("dns"),
-        Yaml::Mapping(build_dns(opts, &opts.rule_sets, &effective_rules)),
+        Yaml::Mapping(build_dns(
+            opts,
+            &opts.rule_sets,
+            &effective_rules,
+            &supported,
+        )),
     );
     if !opts.extra_inbounds.is_empty() {
         root.insert(str_yaml("listeners"), listeners_block(opts));
@@ -292,9 +303,11 @@ const SIDECAR_INBOUND_PREFIX: &str = "in-sc";
 /// loopback mixed listener pinned to its own proxy via the listener
 /// `proxy` field — the mihomo equivalent of the Xray sidecar's
 /// inboundTag→outboundTag 1:1 dispatch. Deliberately no
-/// external-controller / TUN / DNS / geodata: the sidecar never manages
-/// traffic on its own and must validate against an empty home dir (only
-/// the MATCH,DIRECT safety net rule exists, which loads no geodata).
+/// external-controller / TUN / geodata: the sidecar never manages traffic
+/// on its own and must validate against an empty home dir (only the
+/// MATCH,DIRECT safety net rule exists, which loads no geodata). A `dns`
+/// block appears only when a delegated node's server needs the resolvers
+/// its subscription declares — nothing else is ever resolved here.
 pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<BuiltMihomoConfig> {
     if entries.is_empty() {
         return Err(AppError::Config(
@@ -352,6 +365,29 @@ pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<Bu
     root.insert(str_yaml("log-level"), str_yaml("warning"));
     root.insert(str_yaml("proxies"), Yaml::Sequence(proxies));
     root.insert(str_yaml("listeners"), Yaml::Sequence(listeners));
+    // The sidecar dials the delegated nodes' servers itself, so the
+    // subscription-declared resolvers for them travel along.
+    let (server_hosts, server_policy) = server_dns_blocks(entries.iter().map(|(node, _)| node));
+    if !server_hosts.is_empty() {
+        root.insert(str_yaml("hosts"), Yaml::Mapping(server_hosts));
+    }
+    if !server_policy.is_empty() {
+        let mut dns = Mapping::new();
+        dns.insert(str_yaml("enable"), Yaml::Bool(true));
+        let domestic_pool: Vec<String> =
+            DOMESTIC_DNS_POOL.iter().map(|s| (*s).to_string()).collect();
+        // Bootstrap for hostname-addressed resolvers (plain UDP, IP-only).
+        dns.insert(str_yaml("default-nameserver"), dns_seq(&domestic_pool));
+        // mihomo refuses a policy without the base list ("disallow empty
+        // `proxy-server-nameserver` when `proxy-server-nameserver-policy` is
+        // set"); the sidecar's own proxies are all covered by the policy.
+        dns.insert(str_yaml("proxy-server-nameserver"), dns_seq(&domestic_pool));
+        dns.insert(
+            str_yaml("proxy-server-nameserver-policy"),
+            Yaml::Mapping(server_policy),
+        );
+        root.insert(str_yaml("dns"), Yaml::Mapping(dns));
+    }
     // Safety net for traffic that somehow misses a listener pin (listener
     // routing precedes rules, so this should never fire).
     root.insert(
@@ -672,6 +708,37 @@ fn bypass_lan_rules() -> Vec<String> {
     rules
 }
 
+/// Subscription-declared resolvers for node server addresses (see
+/// `domain::ServerDns`): `(hosts, proxy-server-nameserver-policy)`. A static
+/// address pins its server under `hosts`; otherwise the server maps to its
+/// resolver list. The first node to name a server decides it.
+fn server_dns_blocks<'a>(nodes: impl Iterator<Item = &'a ProxyNode>) -> (Mapping, Mapping) {
+    let mut hosts = Mapping::new();
+    let mut policy = Mapping::new();
+    for node in nodes {
+        let Some(dns) = node.server_dns_hint() else {
+            continue;
+        };
+        let server = str_yaml(&server_hostname(&node.server));
+        if let Some(address) = &dns.host {
+            if !hosts.contains_key(&server) {
+                hosts.insert(server, str_yaml(address));
+            }
+        } else if !policy.contains_key(&server) {
+            let resolvers: Vec<Yaml> = dns
+                .nameservers
+                .iter()
+                .filter_map(|url| parse_dns_server_url(url))
+                .map(|spec| str_yaml(&mihomo_resolver_url(&spec)))
+                .collect();
+            if !resolvers.is_empty() {
+                policy.insert(server, Yaml::Sequence(resolvers));
+            }
+        }
+    }
+    (hosts, policy)
+}
+
 // —— DNS ——
 
 /// Map the shared DnsSettings onto mihomo's dns block:
@@ -680,7 +747,12 @@ fn bypass_lan_rules() -> Vec<String> {
 /// and rule-set dns strategies), `hosts`, and fake-ip when enabled — forced
 /// when tun is on (mihomo requires it; the user's stored DNS settings are
 /// not written back, so turning tun off restores them).
-fn build_dns(opts: &BuildOptions, sets: &[RuleSet], effective_rules: &[Rule]) -> Mapping {
+fn build_dns(
+    opts: &BuildOptions,
+    sets: &[RuleSet],
+    effective_rules: &[Rule],
+    nodes: &[ProxyNode],
+) -> Mapping {
     let mut policy_remote: Vec<String> = Vec::new();
     let mut policy_domestic: Vec<String> = Vec::new();
     let mut policy_local: Vec<String> = Vec::new();
@@ -755,6 +827,14 @@ fn build_dns(opts: &BuildOptions, sets: &[RuleSet], effective_rules: &[Rule]) ->
             }
         }
     }
+    // Node server addresses the subscription pins outright join the same
+    // map; the user's own rows win on a collision.
+    let (server_hosts, server_policy) = server_dns_blocks(nodes.iter());
+    for (server, address) in server_hosts {
+        if !hosts.contains_key(&server) {
+            hosts.insert(server, address);
+        }
+    }
 
     let use_fakeip = opts.tun_enabled || opts.dns.fake_ip.enabled;
     let dns_final = opts.dns.normalize_dns_final();
@@ -808,6 +888,16 @@ fn build_dns(opts: &BuildOptions, sets: &[RuleSet], effective_rules: &[Rule]) ->
     // its hostname resolved first (chicken-and-egg → "mihomo-dns resolver:
     // no address for <node-host>" WARNs).
     dns.insert(str_yaml("proxy-server-nameserver"), dns_seq(&domestic_pool));
+    // Nodes whose server resolves only through the resolvers their
+    // subscription declares (private airport domains) are keyed here —
+    // mihomo races a server's entries and every other hostname keeps
+    // using the lists above.
+    if !server_policy.is_empty() {
+        dns.insert(
+            str_yaml("proxy-server-nameserver-policy"),
+            Yaml::Mapping(server_policy),
+        );
+    }
     dns.insert(str_yaml("nameserver"), dns_seq(default_ns));
     if !policy_remote.is_empty() || !policy_domestic.is_empty() || !policy_local.is_empty() {
         let mut policy = Mapping::new();
@@ -1342,6 +1432,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
         .with_computed_id()
     }
@@ -1379,6 +1470,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
         .with_computed_id()
     }
@@ -1409,6 +1501,7 @@ mod tests {
             bypass_lan: true,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         }
@@ -1433,6 +1526,7 @@ mod tests {
             raw: Some(raw.to_string()),
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
         .with_computed_id()
     }
@@ -1621,6 +1715,8 @@ dialer-proxy: 不存在的节点
         assert_eq!(doc["mixed-port"].as_u64(), Some(2080));
         assert_eq!(doc["mode"].as_str(), Some("rule"));
         assert_eq!(doc["external-controller"].as_str(), Some("127.0.0.1:19090"));
+        // Delay tests answer with the warm request, as FlClash shows them.
+        assert_eq!(doc["unified-delay"].as_bool(), Some(true));
         // Main group keeps the sing-box contract: select named "proxy", the
         // selected node listed first.
         let groups = groups_of(&doc);
@@ -2637,5 +2733,186 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
         crate::core::manager::CoreManager::check_config(CoreKind::Mihomo, &bin, &config)
             .expect("mihomo -t accepts the generated config");
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    // A private-domain airport's nodes resolve only through the resolvers its
+    // document declares; mihomo has the native slot for them (`dns.proxy-
+    // server-nameserver-policy`). The app's own proxy-server list keeps
+    // serving every other hostname.
+    #[test]
+    fn subscription_server_resolvers_land_in_proxy_server_nameserver_policy() {
+        use crate::domain::ServerDns;
+        let mut hinted = ss_node("n1");
+        hinted.server = "edge.node".into();
+        hinted = hinted.with_computed_id();
+        hinted.server_dns = ServerDns::new(
+            vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken#DIRECT".into(),
+                "tcp://192.0.2.10:39321".into(),
+            ],
+            None,
+        );
+        let mut pinned = ss_node("n2");
+        pinned.server = "pinned.edge.node".into();
+        pinned = pinned.with_computed_id();
+        pinned.server_dns = ServerDns::new(
+            vec!["tcp://192.0.2.10:39321".into()],
+            Some("192.0.2.11".into()),
+        );
+        let plain = ss_node("n3");
+        let baseline =
+            parse(&build_mihomo_config(std::slice::from_ref(&plain), &default_opts()).unwrap());
+        let doc =
+            parse(&build_mihomo_config(&[hinted, pinned.clone(), plain], &default_opts()).unwrap());
+
+        let policy = &doc["dns"]["proxy-server-nameserver-policy"];
+        // Every entry in subscription order; the `#DIRECT` adapter suffix is
+        // dropped (it names an adapter of the subscription's own config).
+        assert_eq!(
+            policy["edge.node"],
+            Yaml::from(vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken",
+                "tcp://192.0.2.10:39321",
+            ])
+        );
+        assert!(
+            policy.get("pinned.edge.node").is_none(),
+            "a pinned address needs no resolver"
+        );
+        assert!(
+            policy.get("example.com").is_none(),
+            "a node without a hint stays on the app's list"
+        );
+        assert_eq!(
+            doc["dns"]["hosts"]["pinned.edge.node"],
+            Yaml::from("192.0.2.11")
+        );
+        assert_eq!(
+            doc["dns"]["proxy-server-nameserver"], baseline["dns"]["proxy-server-nameserver"],
+            "the app's proxy-server list is untouched"
+        );
+
+        // The user's own hosts row wins on a collision.
+        let mut opts = default_opts();
+        opts.dns.hosts = crate::domain::HostsConfig {
+            enabled: true,
+            include_system: false,
+            entries: vec![crate::domain::HostsEntry {
+                id: "h1".into(),
+                enabled: true,
+                domain: "pinned.edge.node".into(),
+                addr: "10.0.0.8".into(),
+            }],
+        };
+        let doc = parse(&build_mihomo_config(&[pinned], &opts).unwrap());
+        assert_eq!(
+            doc["dns"]["hosts"]["pinned.edge.node"],
+            Yaml::from("10.0.0.8")
+        );
+    }
+
+    #[test]
+    fn sidecar_carries_server_resolvers_of_delegated_nodes() {
+        use crate::domain::ServerDns;
+        let plain = ss_node("n1");
+        let bare = parse(&build_mihomo_sidecar_config(&[(plain, 20890u16)]).unwrap());
+        assert!(bare.get("dns").is_none(), "no hint → no DNS at all");
+        assert!(bare.get("hosts").is_none());
+
+        let mut hinted = ss_node("n2");
+        hinted.server = "edge.node".into();
+        hinted = hinted.with_computed_id();
+        hinted.server_dns = ServerDns::new(vec!["tcp://192.0.2.10:39321#DIRECT".into()], None);
+        let mut pinned = ss_node("n3");
+        pinned.server = "pinned.edge.node".into();
+        pinned = pinned.with_computed_id();
+        pinned.server_dns = ServerDns::new(Vec::new(), Some("192.0.2.11".into()));
+        let doc =
+            parse(&build_mihomo_sidecar_config(&[(hinted, 20890u16), (pinned, 20891u16)]).unwrap());
+        assert_eq!(
+            doc["dns"]["proxy-server-nameserver-policy"]["edge.node"],
+            Yaml::from(vec!["tcp://192.0.2.10:39321"])
+        );
+        // Only what the proxy-server resolvers need — never a general resolver.
+        assert!(doc["dns"].get("nameserver").is_none());
+        assert_eq!(doc["dns"]["default-nameserver"][0], Yaml::from("223.5.5.5"));
+        // mihomo refuses a policy without the base list.
+        assert_eq!(
+            doc["dns"]["proxy-server-nameserver"][0],
+            Yaml::from("223.5.5.5")
+        );
+        assert_eq!(doc["hosts"]["pinned.edge.node"], Yaml::from("192.0.2.11"));
+        assert_eq!(
+            doc["rules"][0],
+            Yaml::from("MATCH,DIRECT"),
+            "safety net rule unchanged"
+        );
+    }
+
+    /// Real mihomo must accept the emitted resolver URLs (every transport we
+    /// can emit) — in the main config and in the sidecar config, which must
+    /// stay loadable against an empty home dir.
+    /// `cargo test --lib config::mihomo::tests::live_mihomo_server_dns_validates -- --ignored`
+    #[test]
+    #[ignore = "needs the bundled dev mihomo binary"]
+    fn live_mihomo_server_dns_validates() {
+        use crate::domain::ServerDns;
+        let bin = crate::core::find_bundled_core(None, CoreKind::Mihomo)
+            .expect("bundled mihomo binary — run the fetch-bundled-mihomo script");
+        let mut hinted = ss_node("n1");
+        hinted.server = "edge.node".into();
+        hinted = hinted.with_computed_id();
+        hinted.server_dns = ServerDns::new(
+            vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken#DIRECT".into(),
+                "tcp://192.0.2.10:39321".into(),
+            ],
+            None,
+        );
+        let mut more = ss_node("n2");
+        more.server = "other.edge.node".into();
+        more = more.with_computed_id();
+        more.server_dns = ServerDns::new(
+            vec![
+                "1.1.1.1:5353".into(),
+                "tls://dot.example.com".into(),
+                "quic://doq.example.com:853".into(),
+                "udp://[2001:db8::1]:5353".into(),
+            ],
+            None,
+        );
+        let mut pinned = ss_node("n3");
+        pinned.server = "pinned.edge.node".into();
+        pinned = pinned.with_computed_id();
+        pinned.server_dns = ServerDns::new(Vec::new(), Some("192.0.2.11".into()));
+        let main = build_mihomo_config(&[hinted.clone(), more, pinned.clone()], &default_opts())
+            .expect("main build");
+        let side = build_mihomo_sidecar_config(&[(hinted, 20890u16), (pinned, 20891u16)])
+            .expect("sidecar build");
+
+        let dir =
+            std::env::temp_dir().join(format!("satelite-mihomo-server-dns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_path = dir.join("main.yaml");
+        let side_path = dir.join("side.yaml");
+        std::fs::write(&main_path, &main.yaml).unwrap();
+        std::fs::write(&side_path, &side.yaml).unwrap();
+        for (path, label) in [(&main_path, "main"), (&side_path, "sidecar")] {
+            let output = std::process::Command::new(&bin)
+                .args(["-t", "-f"])
+                .arg(path)
+                .arg("-d")
+                .arg(&dir)
+                .output()
+                .expect("spawn mihomo");
+            assert!(
+                output.status.success(),
+                "mihomo -t rejected the {label} config:\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

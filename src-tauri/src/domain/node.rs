@@ -435,9 +435,24 @@ pub struct ProxyNode {
     /// Unix timestamp of last latency test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_at: Option<i64>,
+    /// How the source subscription says to resolve `server` — its
+    /// `dns.proxy-server-nameserver(-policy)` / `hosts` declarations, folded
+    /// in by the clash parser (see `domain::ServerDns`). `None` (every other
+    /// source) resolves through the app's own DNS settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_dns: Option<crate::domain::ServerDns>,
 }
 
 impl ProxyNode {
+    /// The subscription-declared resolvers for this node's server address —
+    /// `None` when the subscription declared none, or when `server` is an
+    /// IP literal (nothing to resolve).
+    pub fn server_dns_hint(&self) -> Option<&crate::domain::ServerDns> {
+        self.server_dns
+            .as_ref()
+            .filter(|_| !crate::domain::is_ip_literal(&self.server))
+    }
+
     /// Stable id keyed on backend identity — server/port/protocol/credentials —
     /// deliberately excluding the display name. Airport remarks change across
     /// a refresh; the underlying node (same host, same auth) shouldn't lose
@@ -846,6 +861,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 

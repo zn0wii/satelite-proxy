@@ -38,11 +38,13 @@ pub struct ListedNode {
     pub favorite: bool,
 }
 
-/// Strip the verbatim raw body before flattening a node onto the wire —
-/// listings would otherwise carry hundreds of KB of YAML the UI never uses
+/// Strip generation-only fields before flattening a node onto the wire —
+/// the verbatim raw body (listings would otherwise carry hundreds of KB of
+/// YAML) and the subscription's server resolvers. The UI uses neither
 /// (generation reads the store directly, not the wire copy).
 fn wire_node(mut node: ProxyNode) -> ProxyNode {
     node.raw = None;
+    node.server_dns = None;
     node
 }
 
@@ -754,6 +756,7 @@ fn extract_custom_nodes(
             .into_iter()
             .map(|mut node| {
                 node.raw = None;
+                node.server_dns = None;
                 node
             })
             .map(|node| ListedNode {
@@ -923,6 +926,9 @@ pub async fn generate_singbox_config(
             sidecar,
             tls_fragment_singbox: settings.tls_fragment_singbox,
             tls_fragment_xray: settings.tls_fragment_xray,
+            // Preview / manual generation: the probe lane is allocated per
+            // core start (see `runtime::start_proxy`), never here.
+            probe: None,
         };
         let result = match crate::core::CoreKind::parse(&core_type) {
             crate::core::CoreKind::Mihomo => {
@@ -1054,6 +1060,9 @@ pub async fn preview_singbox_config(
             sidecar,
             tls_fragment_singbox: settings.tls_fragment_singbox,
             tls_fragment_xray: settings.tls_fragment_xray,
+            // Preview / manual generation: the probe lane is allocated per
+            // core start (see `runtime::start_proxy`), never here.
+            probe: None,
         };
         let result = match crate::core::CoreKind::parse(&core_type) {
             crate::core::CoreKind::Mihomo => {

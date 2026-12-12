@@ -1,12 +1,14 @@
 //! Orchestrates core + system proxy.
 
-use crate::api::{ClashApi, ConnectionInfo, RequestRecord, TrafficTotals, XrayMetrics};
+use crate::api::{
+    ClashApi, ConnectionInfo, RequestRecord, TrafficTotals, UnifiedDelay, UnifiedLane, XrayMetrics,
+};
 use crate::config::{
     build_mihomo_config, build_mihomo_sidecar_config, build_singbox_config, build_xray_config,
     build_xray_sidecar_config, generate_api_secret, inspect_mihomo_config, inspect_singbox_config,
     inspect_xray_config, outbound_tag, write_active_config, write_active_yaml_config,
     write_custom_config, write_mihomo_sidecar_config, write_xray_sidecar_config, BuildOptions,
-    SidecarPlan,
+    ProbeLane, SidecarPlan, DIAG_INBOUND_PORT, PROBE_FALLBACK_PORT,
 };
 use crate::core::manager::{CoreManager, CoreState};
 use crate::core::resolve_core_bin;
@@ -1257,6 +1259,14 @@ impl Runtime {
         let secret = resolve_clash_api_secret(store);
         let mut opts = build_options(store, secret.clone());
         opts.sidecar = sidecar_plan.clone();
+        // Probe lane for unified-delay tests (see `config::ProbeLane`): a
+        // fresh port and secret per start, so a lane of a previous run can
+        // never be reached by a stale client.
+        let probe = ProbeLane {
+            port: pick_probe_port(&store.settings, sidecar_plan.as_ref()),
+            secret: generate_api_secret(),
+        };
+        opts.probe = Some(probe.clone());
         let built = build_singbox_config(&nodes, &opts)?;
         let config_path = write_active_config(app_data_dir, &built)?;
         if store.settings.current_node_id.is_none() {
@@ -1287,7 +1297,12 @@ impl Runtime {
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
 
-        let api = ClashApi::new("127.0.0.1", store.settings.api_port, &secret);
+        let api = ClashApi::new("127.0.0.1", store.settings.api_port, &secret).with_unified_delay(
+            UnifiedDelay::Lane(UnifiedLane {
+                port: probe.port,
+                secret: probe.secret,
+            }),
+        );
         // TUN start can take a few seconds (utun + routes) — or much longer
         // when the wintun adapter itself is slow to come up. Health uses a
         // short base window (we hold the runtime lock here), extended on
@@ -1819,7 +1834,11 @@ impl Runtime {
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
 
-        let api = ClashApi::new("127.0.0.1", store.settings.api_port, &secret);
+        // The generated config sets `unified-delay`, so the API's answer is
+        // already the warm request. Custom mihomo profiles stay unmarked:
+        // whether they set it is not known.
+        let api = ClashApi::new("127.0.0.1", store.settings.api_port, &secret)
+            .with_unified_delay(UnifiedDelay::Core);
         let max_wait = if elevated {
             Duration::from_secs(10)
         } else {
@@ -2412,7 +2431,7 @@ fn readiness_failure_detail(
 
 /// Shared BuildOptions for both generators (sing-box and Xray). The api
 /// secret is only consumed by the sing-box clash_api; Xray ignores it.
-fn build_options(store: &AppStore, api_secret: String) -> BuildOptions {
+pub(crate) fn build_options(store: &AppStore, api_secret: String) -> BuildOptions {
     BuildOptions {
         mixed_port: store.settings.mixed_port,
         allow_lan: store.settings.allow_lan,
@@ -2438,9 +2457,36 @@ fn build_options(store: &AppStore, api_secret: String) -> BuildOptions {
         bypass_lan: store.settings.bypass_lan,
         tun_interface_name: None,
         sidecar: None,
+        probe: None,
         tls_fragment_singbox: store.settings.tls_fragment_singbox,
         tls_fragment_xray: store.settings.tls_fragment_xray,
     }
+}
+
+/// Port for this start's probe lane (`config::ProbeLane`): one the OS hands
+/// out as free right now, as long as this start configures no other listener
+/// on it. Those are free at this moment too — the previous core has been
+/// stopped — so without the exclusion the OS could well pick the mixed port.
+fn pick_probe_port(settings: &crate::domain::AppSettings, sidecar: Option<&SidecarPlan>) -> u16 {
+    let mut taken = vec![settings.mixed_port, settings.api_port, DIAG_INBOUND_PORT];
+    taken.extend(settings.extra_inbounds.iter().map(|inbound| inbound.port));
+    if let Some(plan) = sidecar {
+        taken.extend(plan.ports.iter().map(|entry| entry.port));
+    }
+    for _ in 0..8 {
+        let Ok(probe) = std::net::TcpListener::bind("127.0.0.1:0") else {
+            break;
+        };
+        let Ok(address) = probe.local_addr() else {
+            continue;
+        };
+        let port = address.port();
+        drop(probe);
+        if !taken.contains(&port) {
+            return port;
+        }
+    }
+    PROBE_FALLBACK_PORT
 }
 
 /// Delegated nodes per sidecar plan cap this high; the rest stay native.
@@ -2880,6 +2926,55 @@ mod clash_api_secret_tests {
 }
 
 #[cfg(test)]
+mod probe_port_tests {
+    use super::*;
+
+    // The lane's port must not be one this start configures elsewhere. The
+    // mixed port in particular is free at pick time — the previous core is
+    // stopped — so the OS can hand it out, and it has to be skipped.
+    #[test]
+    fn probe_port_skips_every_listener_of_the_start() {
+        let mut store = AppStore::default();
+        store.settings.mixed_port = 2080;
+        store.settings.api_port = 19090;
+        store
+            .settings
+            .extra_inbounds
+            .push(crate::domain::ExtraInbound {
+                id: "extra-1".into(),
+                kind: "mixed".into(),
+                port: 2081,
+                allow_lan: false,
+            });
+        let plan = SidecarPlan {
+            ports: vec![crate::config::SidecarPort {
+                node_id: "n1".into(),
+                port: 20890,
+                kind: CoreKind::Xray,
+            }],
+        };
+        let taken = [2080, 19090, 2081, 20890, DIAG_INBOUND_PORT];
+
+        let port = pick_probe_port(&store.settings, Some(&plan));
+        assert!(
+            !taken.contains(&port),
+            "lane port {port} collides with a listener"
+        );
+        assert_ne!(port, 0);
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "the core has to be able to bind the lane port"
+        );
+
+        let bare = pick_probe_port(&store.settings, None);
+        assert!(
+            !taken[..3].contains(&bare),
+            "lane port {bare} collides with a listener"
+        );
+    }
+}
+
+#[cfg(test)]
 mod sidecar_plan_tests {
     use super::*;
     use crate::domain::{ProtocolConfig, ProxyChain, TlsConfig, Transport};
@@ -2922,6 +3017,7 @@ mod sidecar_plan_tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 

@@ -1,11 +1,12 @@
 //! Build sing-box JSON from normalized [`ProxyNode`]s.
 
-use crate::config::dns_build::{build_dns_section, build_hosts_route_rules};
+use crate::config::dns_build::{build_dns_section, build_hosts_route_rules, extend_hosts_layer};
 use crate::config::punycode::to_ascii_domain;
+use crate::config::server_dns::{server_hostname, singbox_resolver_server, singbox_resolver_tag};
 use crate::domain::{
-    builtin_remote_ip_only, AutoSelectMode, DnsSettings, ExtraInbound, OutboundMode, Protocol,
-    ProtocolConfig, ProxyNode, Rule, RuleSet, RuleSetStrategy, RuleTarget, RuleType, TlsConfig,
-    Transport,
+    builtin_remote_ip_only, AutoSelectMode, DnsServerSpec, DnsSettings, ExtraInbound, OutboundMode,
+    Protocol, ProtocolConfig, ProxyNode, Rule, RuleSet, RuleSetStrategy, RuleTarget, RuleType,
+    ServerDns, TlsConfig, Transport,
 };
 use crate::error::{AppError, AppResult};
 use serde_json::{json, Value};
@@ -18,6 +19,11 @@ use sha2::{Digest, Sha256};
 pub const DIAG_INBOUND_PORT: u16 = 26486;
 pub const DIAG_INBOUND_TAG: &str = "diag-in";
 pub const DIAG_SELECTOR_TAG: &str = "chain-diag";
+/// Tag of the probe lane's inbound (see [`ProbeLane`]).
+pub const PROBE_INBOUND_TAG: &str = "probe-in";
+/// Port of last resort for the probe lane, used only when the OS won't
+/// hand out a free one (see `runtime::pick_probe_port`).
+pub const PROBE_FALLBACK_PORT: u16 = 26487;
 
 #[derive(Clone)]
 pub struct BuildOptions {
@@ -79,6 +85,9 @@ pub struct BuildOptions {
     /// Nodes routed through the companion Xray sidecar process (loopback
     /// socks outbounds). `None`/empty = fully native config (default).
     pub sidecar: Option<SidecarPlan>,
+    /// Per-node probe lane for unified-delay measurement
+    /// (`services::unified_delay`). `None` = not emitted.
+    pub probe: Option<ProbeLane>,
     /// TLS ClientHello fragmentation: sing-box generator sets `tls.fragment`
     /// on TLS-bearing node outbounds (settings `tls_fragment_singbox`).
     pub tls_fragment_singbox: bool,
@@ -104,6 +113,20 @@ impl BuildOptions {
             _ => "proxy",
         }
     }
+}
+
+/// The config's probe lane: a loopback-only mixed inbound carrying one
+/// account per node outbound, and a route rule per account sending it out
+/// through that node. The app uses it to measure a node's unified delay
+/// itself — two requests over one connection, the second timed — because
+/// sing-box's delay API always measures a cold request. Rules match on
+/// `inbound` + `auth_user`, ahead of every user rule, so they neither
+/// disturb user traffic nor get overridden by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeLane {
+    pub port: u16,
+    /// Password shared by the accounts; the outbound tag is the username.
+    pub secret: String,
 }
 
 /// Nodes delegated to a sidecar process (`settings.protocol_cores` pins).
@@ -372,6 +395,12 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
     // DNS `final` is configured independently on the DNS page (local/domestic/
     // remote) and no longer follows the routing `final`.
     let mut built_dns = build_dns_section(&opts.dns, opts.tun_enabled, &effective_rules);
+    add_server_dns(
+        &mut built_dns.dns,
+        &built_dns.default_resolver,
+        nodes,
+        &[&outbounds, &node_endpoints],
+    );
     let (rule_set_defs, grouped_route_rules, grouped_dns_rules) =
         build_grouped_rule_sets(&opts.rule_sets, nodes, &tags, &chain_entry_tags);
     if let Some(dns_rules) = built_dns.dns.get_mut("rules").and_then(Value::as_array_mut) {
@@ -452,6 +481,17 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
             "outbound": DIAG_SELECTOR_TAG
         }));
     }
+    if opts.probe.is_some() {
+        // One rule per node: the lane's account for a node leaves through
+        // that node, whatever the user's rules, modes or route.final say.
+        for tag in &tags {
+            route_rules.push(json!({
+                "inbound": [PROBE_INBOUND_TAG],
+                "auth_user": [tag],
+                "outbound": tag
+            }));
+        }
+    }
     if opts.block_quic {
         // QUIC relayed through XUDP-in-TCP carries two independent congestion
         // controllers (inner QUIC, outer TCP); on a mediocre link that fights
@@ -527,6 +567,20 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
             "tag": DIAG_INBOUND_TAG,
             "listen": "127.0.0.1",
             "listen_port": DIAG_INBOUND_PORT
+        }));
+    }
+
+    if let Some(probe) = &opts.probe {
+        // Loopback-only and password-protected: every account is one node.
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": PROBE_INBOUND_TAG,
+            "listen": "127.0.0.1",
+            "listen_port": probe.port,
+            "users": tags.iter().map(|tag| json!({
+                "username": tag,
+                "password": probe.secret
+            })).collect::<Vec<_>>()
         }));
     }
 
@@ -1999,7 +2053,81 @@ fn node_to_outbound_tagged(
         }
     }
 
+    // The subscription declares a private resolver for this server (see
+    // `domain::ServerDns`): the outbound resolves its own server address
+    // through it instead of the app's default resolver. Per-node extras
+    // (the shadowtls detour) dial the same server, so they carry it too —
+    // and chain-hop clones, minted through this function, inherit it.
+    if let Some(tag) = node
+        .server_dns_hint()
+        .filter(|dns| dns.host.is_none())
+        .and_then(ServerDns::preferred_spec)
+        .map(|spec| singbox_resolver_tag(&spec))
+    {
+        for outbound in std::iter::once(&mut ob).chain(extra_outbounds.iter_mut()) {
+            outbound["domain_resolver"] = json!(tag);
+        }
+    }
+
     Ok((tag, ob, extra_outbounds))
+}
+
+/// Wire subscription-declared proxy-server resolvers (see
+/// `domain::ServerDns`) into the config.
+///
+/// Every outbound carrying a `domain_resolver` (set in
+/// [`node_to_outbound_tagged`]) points at one DNS server per resolver;
+/// those servers are defined here in first-reference order. A static
+/// address for the server joins the hosts layer instead. Sidecar-delegated
+/// nodes are loopback socks outbounds — nothing to resolve here; the
+/// sidecar config carries its own copy of the hint.
+///
+/// `emitted` are the final outbound / endpoint lists; `bootstrap` is the tag
+/// of `route.default_domain_resolver`, which hostname-addressed resolvers
+/// use to resolve their own server.
+fn add_server_dns(dns: &mut Value, bootstrap: &str, nodes: &[ProxyNode], emitted: &[&[Value]]) {
+    // First-reference order keeps the servers list deterministic.
+    let mut referenced: Vec<String> = Vec::new();
+    for value in emitted.iter().flat_map(|list| list.iter()) {
+        if let Some(tag) = value.get("domain_resolver").and_then(Value::as_str) {
+            if !referenced.iter().any(|seen| seen == tag) {
+                referenced.push(tag.to_string());
+            }
+        }
+    }
+    if referenced.is_empty()
+        && nodes
+            .iter()
+            .all(|node| node.server_dns_hint().is_none_or(|dns| dns.host.is_none()))
+    {
+        return;
+    }
+    // Same node list that produced `emitted`, so every referenced tag
+    // resolves to a spec here.
+    let resolvers: Vec<(String, DnsServerSpec)> = nodes
+        .iter()
+        .filter_map(|node| {
+            node.server_dns_hint()
+                .and_then(ServerDns::preferred_spec)
+                .map(|spec| (singbox_resolver_tag(&spec), spec))
+        })
+        .collect();
+    if let Some(servers) = dns.get_mut("servers").and_then(Value::as_array_mut) {
+        for tag in &referenced {
+            if let Some((_, spec)) = resolvers.iter().find(|(candidate, _)| candidate == tag) {
+                servers.push(singbox_resolver_server(spec, tag, bootstrap));
+            }
+        }
+    }
+    let pinned: Vec<(String, String)> = nodes
+        .iter()
+        .filter_map(|node| {
+            node.server_dns_hint()
+                .and_then(|dns| dns.host.clone())
+                .map(|address| (server_hostname(&node.server), address))
+        })
+        .collect();
+    extend_hosts_layer(dns, pinned);
 }
 
 /// Only emit known uTLS profile names (ignore hex pins / garbage from subscriptions).
@@ -2169,6 +2297,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 
@@ -2193,6 +2322,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 
@@ -2218,6 +2348,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 
@@ -2251,6 +2382,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         };
@@ -2379,6 +2511,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3098,6 +3231,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3216,6 +3350,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3264,6 +3399,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         };
@@ -3318,6 +3454,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3386,6 +3523,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3431,6 +3569,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3481,6 +3620,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3550,6 +3690,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         };
@@ -3600,6 +3741,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3640,6 +3782,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         };
@@ -3710,6 +3853,7 @@ mod tests {
             bypass_lan,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         };
@@ -3792,6 +3936,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         };
         let (_, ob, _) = node_to_outbound(&node).unwrap();
         assert_eq!(ob["type"], "vmess");
@@ -3827,6 +3972,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3865,6 +4011,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -3904,6 +4051,7 @@ mod tests {
                     bypass_lan: false,
                     tun_interface_name: None,
                     sidecar: None,
+                    probe: None,
                     tls_fragment_singbox: false,
                     tls_fragment_xray: false,
                 },
@@ -3949,6 +4097,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -4000,6 +4149,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -4052,6 +4202,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -4108,6 +4259,7 @@ mod tests {
                 bypass_lan: false,
                 tun_interface_name: None,
                 sidecar: None,
+                probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
             },
@@ -4277,6 +4429,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         };
@@ -4333,6 +4486,86 @@ mod tests {
                 .any(|o| o["tag"] == json!("chain-diag")),
             "no chains -> no diag selector"
         );
+    }
+
+    #[test]
+    fn probe_lane_gives_every_node_an_account_that_leaves_through_it() {
+        // Latency tests go out through one account per node: the lane's
+        // inbound carries them and a rule per account sends each out through
+        // its own node, whatever the user's rules say. A node delegated to a
+        // sidecar keeps its tag in the main config, so it gets one too.
+        use crate::domain::{Rule, RuleTarget, RuleType};
+        let nodes = vec![sample_node("n1", "A"), sample_node("n2", "B")];
+        let mut opts = sidecar_opts(Some(SidecarPlan {
+            ports: vec![crate::config::SidecarPort {
+                node_id: "n2".into(),
+                port: 20890,
+                kind: crate::core::CoreKind::Xray,
+            }],
+        }));
+        opts.rules = vec![Rule::new(
+            RuleType::DomainSuffix,
+            "example.com".into(),
+            RuleTarget::Direct,
+            10,
+        )];
+        opts.probe = Some(ProbeLane {
+            port: 26499,
+            secret: "lane-secret".into(),
+        });
+        let built = build_singbox_config(&nodes, &opts).unwrap();
+
+        let lane = built.value["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|inbound| inbound["tag"] == json!(PROBE_INBOUND_TAG))
+            .expect("probe inbound emitted");
+        assert_eq!(lane["type"], json!("mixed"));
+        assert_eq!(lane["listen"], json!("127.0.0.1"), "loopback only");
+        assert_eq!(lane["listen_port"], json!(26499));
+        let accounts = lane["users"].as_array().unwrap();
+        let expected: Vec<Value> = nodes
+            .iter()
+            .map(|node| json!({ "username": outbound_tag(node), "password": "lane-secret" }))
+            .collect();
+        assert_eq!(
+            accounts, &expected,
+            "one account per node, the tag as username"
+        );
+
+        let rules = built.value["route"]["rules"].as_array().unwrap();
+        let user_rule = rules
+            .iter()
+            .position(|rule| rule["domain_suffix"] == json!(["example.com"]))
+            .expect("user rule");
+        for node in &nodes {
+            let tag = outbound_tag(node);
+            let at = rules
+                .iter()
+                .position(|rule| {
+                    rule["inbound"] == json!([PROBE_INBOUND_TAG])
+                        && rule["auth_user"] == json!([tag])
+                })
+                .unwrap_or_else(|| panic!("no rule for account {tag}"));
+            assert!(at > 0, "after the sniff rule");
+            assert!(at < user_rule, "ahead of every user rule");
+            assert_eq!(rules[at]["outbound"], json!(tag));
+        }
+
+        // Without the option there is no lane at all.
+        let plain = build_singbox_config(&nodes, &sidecar_opts(None)).unwrap();
+        let mentions_lane = |value: &Value| value["inbound"] == json!([PROBE_INBOUND_TAG]);
+        assert!(plain.value["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|inbound| inbound["tag"] != json!(PROBE_INBOUND_TAG)));
+        assert!(plain.value["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| !mentions_lane(rule)));
     }
 
     #[test]
@@ -4663,6 +4896,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: plan,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         }
@@ -4909,6 +5143,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 
@@ -4931,6 +5166,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 
@@ -4999,6 +5235,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         }
@@ -5094,5 +5331,417 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn private_node(id: &str, server: &str) -> ProxyNode {
+        let mut node = sample_node(id, "Private");
+        node.server = server.into();
+        node
+    }
+
+    fn outbounds_of(built: &BuiltConfig) -> &Vec<Value> {
+        built.value["outbounds"].as_array().unwrap()
+    }
+
+    fn dns_servers_of(built: &BuiltConfig) -> &Vec<Value> {
+        built.value["dns"]["servers"].as_array().unwrap()
+    }
+
+    fn find_outbound<'a>(built: &'a BuiltConfig, tag: &str) -> &'a Value {
+        outbounds_of(built)
+            .iter()
+            .find(|o| o["tag"] == json!(tag))
+            .unwrap_or_else(|| panic!("outbound {tag} emitted"))
+    }
+
+    // A private-domain airport declares its own resolvers for node servers
+    // (`dns.proxy-server-nameserver(-policy)`). sing-box has no equivalent
+    // of mihomo's proxy-server-nameserver, so a hinted outbound carries
+    // `domain_resolver` → a dedicated DNS server. Without it the hostname is
+    // looked up through the default resolver and every node dies with
+    // NXDOMAIN — the "all latency tests time out" report.
+    #[test]
+    fn hinted_node_resolves_its_server_through_a_dedicated_dns_server() {
+        use crate::domain::ServerDns;
+        let mut hinted = private_node("n1", "edge.node");
+        hinted.server_dns = ServerDns::new(
+            vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken#DIRECT".into(),
+                "tcp://192.0.2.10:39321".into(),
+            ],
+            None,
+        );
+        let plain = private_node("n2", "public.example.com");
+        let hinted_tag = outbound_tag(&hinted);
+        let plain_tag = outbound_tag(&plain);
+        let baseline =
+            build_singbox_config(std::slice::from_ref(&plain), &base_build_options()).unwrap();
+        let built = build_singbox_config(&[hinted, plain], &base_build_options()).unwrap();
+
+        let resolver = find_outbound(&built, &hinted_tag)["domain_resolver"]
+            .as_str()
+            .expect("hinted outbound carries domain_resolver")
+            .to_string();
+        assert!(resolver.starts_with("dns-node-"));
+        assert!(
+            find_outbound(&built, &plain_tag)
+                .get("domain_resolver")
+                .is_none(),
+            "a node without a hint keeps the app's default resolver"
+        );
+
+        // Exactly one server was added — for the resolver the outbound
+        // points at. The IP-literal one wins the single slot (no bootstrap
+        // hostname to poison); the unreferenced DoH hostname is not emitted.
+        let added: Vec<&Value> = dns_servers_of(&built)
+            .iter()
+            .filter(|server| {
+                server["tag"]
+                    .as_str()
+                    .is_some_and(|tag| tag.starts_with("dns-node-"))
+            })
+            .collect();
+        assert_eq!(
+            dns_servers_of(&built).len(),
+            dns_servers_of(&baseline).len() + 1
+        );
+        assert_eq!(added.len(), 1);
+        assert_eq!(
+            added[0],
+            &json!({
+                "type": "tcp",
+                "tag": resolver,
+                "server": "192.0.2.10",
+                "server_port": 39321,
+            })
+        );
+        // An absent detour is already a direct dial; sing-box refuses an
+        // explicit `detour: direct` at start (v1.14.0).
+        assert!(added[0].get("detour").is_none());
+    }
+
+    #[test]
+    fn nodes_sharing_a_resolver_share_one_dns_server() {
+        use crate::domain::ServerDns;
+        let hint = || {
+            ServerDns::new(
+                vec![
+                    "https://pb-dns.example.com:8443/dns-query/t0ken".into(),
+                    "tcp://192.0.2.10:39321".into(),
+                ],
+                None,
+            )
+        };
+        let mut a = private_node("n1", "a.edge.node");
+        a.server_dns = hint();
+        let mut b = private_node("n2", "b.edge.node");
+        b.server_dns = hint();
+        let nodes = vec![a, b];
+        let built = build_singbox_config(&nodes, &base_build_options()).unwrap();
+        let resolvers: Vec<&Value> = nodes
+            .iter()
+            .map(|node| &find_outbound(&built, &outbound_tag(node))["domain_resolver"])
+            .collect();
+        assert_eq!(resolvers[0], resolvers[1]);
+        assert_eq!(
+            dns_servers_of(&built)
+                .iter()
+                .filter(|server| server["tag"] == *resolvers[0])
+                .count(),
+            1
+        );
+    }
+
+    // Chain hops are clones of a node's outbound; they dial the same server,
+    // so the clone must resolve it the same way.
+    #[test]
+    fn chain_hop_clone_inherits_the_server_resolver() {
+        use crate::domain::{ChainHop, ProxyChain, ServerDns};
+        let mut entry = private_node("n1", "edge.node");
+        entry.server_dns = ServerDns::new(vec!["tcp://192.0.2.10:39321".into()], None);
+        let exit = sample_node("n2", "Exit");
+        let chain = ProxyChain::new(
+            "私有链",
+            vec![
+                ChainHop::Node {
+                    node_id: "n1".into(),
+                },
+                ChainHop::Node {
+                    node_id: "n2".into(),
+                },
+            ],
+        );
+        let built = build_singbox_config(
+            &[entry, exit],
+            &BuildOptions {
+                chains: vec![chain],
+                ..base_build_options()
+            },
+        )
+        .unwrap();
+        let dialers: Vec<&Value> = outbounds_of(&built)
+            .iter()
+            .filter(|outbound| outbound["server"] == "edge.node")
+            .collect();
+        assert_eq!(
+            dialers.len(),
+            2,
+            "the node's own outbound + its chain-hop clone"
+        );
+        for dialer in &dialers {
+            assert!(
+                dialer["domain_resolver"]
+                    .as_str()
+                    .is_some_and(|tag| tag.starts_with("dns-node-")),
+                "every outbound dialing the private server resolves through its resolver"
+            );
+        }
+        assert_eq!(dialers[0]["domain_resolver"], dialers[1]["domain_resolver"]);
+    }
+
+    // A sidecar-delegated node is a loopback socks outbound in the main
+    // config — nothing to resolve here. The sidecar config carries the hint.
+    #[test]
+    fn sidecar_delegated_hinted_node_adds_nothing_to_the_main_config() {
+        use crate::domain::ServerDns;
+        let mut node = private_node("n1", "edge.node");
+        node.server_dns = ServerDns::new(vec!["tcp://192.0.2.10:39321".into()], None);
+        let tag = outbound_tag(&node);
+        let plan = SidecarPlan {
+            ports: vec![SidecarPort {
+                node_id: "n1".into(),
+                port: 21001,
+                kind: crate::core::CoreKind::Mihomo,
+            }],
+        };
+        let built = build_singbox_config(&[node], &sidecar_opts(Some(plan))).unwrap();
+        let outbound = find_outbound(&built, &tag);
+        assert_eq!(outbound["type"], json!("socks"));
+        assert_eq!(outbound["server"], json!("127.0.0.1"));
+        assert!(outbound.get("domain_resolver").is_none());
+        assert!(dns_servers_of(&built).iter().all(|server| server["tag"]
+            .as_str()
+            .is_none_or(|tag| !tag.starts_with("dns-node-"))));
+    }
+
+    // `hosts` rows pin a node server outright: a static answer in the hosts
+    // layer, no resolver and no `domain_resolver`.
+    #[test]
+    fn pinned_server_address_joins_the_hosts_layer() {
+        use crate::domain::ServerDns;
+        let mut node = private_node("n1", "Edge.Node");
+        node.server_dns = ServerDns::new(
+            vec!["tcp://192.0.2.10:39321".into()],
+            Some("192.0.2.11".into()),
+        );
+        let tag = outbound_tag(&node);
+
+        // No user hosts → the hosts server + rule are created.
+        let built = build_singbox_config(&[node.clone()], &base_build_options()).unwrap();
+        assert!(find_outbound(&built, &tag).get("domain_resolver").is_none());
+        let servers = dns_servers_of(&built);
+        assert!(
+            servers.iter().all(|server| server["tag"]
+                .as_str()
+                .is_none_or(|tag| !tag.starts_with("dns-node-"))),
+            "a pinned address needs no resolver"
+        );
+        let hosts = servers
+            .iter()
+            .find(|server| server["type"] == "hosts")
+            .expect("hosts server");
+        assert_eq!(hosts["predefined"]["edge.node"], json!(["192.0.2.11"]));
+        let rules = built.value["dns"]["rules"].as_array().unwrap();
+        assert_eq!(
+            rules[0]["server"],
+            json!(hosts["tag"]),
+            "hosts answers come first"
+        );
+        assert!(rules[0]["domain"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("edge.node")));
+
+        // With user hosts the row joins the existing layer, and the user's
+        // own row for the same name wins.
+        let mut opts = base_build_options();
+        opts.dns.hosts = crate::domain::HostsConfig {
+            enabled: true,
+            include_system: false,
+            entries: vec![
+                crate::domain::HostsEntry {
+                    id: "h1".into(),
+                    enabled: true,
+                    domain: "edge.node".into(),
+                    addr: "10.0.0.8".into(),
+                },
+                crate::domain::HostsEntry {
+                    id: "h2".into(),
+                    enabled: true,
+                    domain: "corp.example".into(),
+                    addr: "10.0.0.9".into(),
+                },
+            ],
+        };
+        let built = build_singbox_config(&[node], &opts).unwrap();
+        let servers = dns_servers_of(&built);
+        assert_eq!(
+            servers
+                .iter()
+                .filter(|server| server["type"] == "hosts")
+                .count(),
+            1
+        );
+        let hosts = servers
+            .iter()
+            .find(|server| server["type"] == "hosts")
+            .unwrap();
+        assert_eq!(
+            hosts["predefined"]["edge.node"],
+            json!(["10.0.0.8"]),
+            "user row wins"
+        );
+        assert_eq!(hosts["predefined"]["corp.example"], json!(["10.0.0.9"]));
+    }
+
+    // A hostname-addressed resolver needs a bootstrap resolver of its own —
+    // required since sing-box 1.14 whenever more than one DNS server exists.
+    // It gets the tag of `route.default_domain_resolver`.
+    #[test]
+    fn hostname_resolver_bootstraps_through_the_default_domain_resolver() {
+        use crate::domain::ServerDns;
+        let mut node = private_node("n1", "edge.node");
+        node.server_dns = ServerDns::new(
+            vec!["https://pb-dns.example.com:8443/dns-query/t0ken".into()],
+            None,
+        );
+        let tag = outbound_tag(&node);
+        for (tun, expected) in [(false, "dns-local"), (true, "dns-cn")] {
+            let built = build_singbox_config(
+                &[node.clone()],
+                &BuildOptions {
+                    tun_enabled: tun,
+                    ..base_build_options()
+                },
+            )
+            .unwrap();
+            let resolver = find_outbound(&built, &tag)["domain_resolver"]
+                .as_str()
+                .unwrap();
+            let server = dns_servers_of(&built)
+                .iter()
+                .find(|server| server["tag"] == resolver)
+                .unwrap();
+            assert_eq!(server["type"], json!("https"));
+            assert_eq!(server["server"], json!("pb-dns.example.com"));
+            assert_eq!(server["server_port"], json!(8443));
+            assert_eq!(server["path"], json!("/dns-query/t0ken"));
+            assert_eq!(server["domain_resolver"], json!(expected));
+            assert_eq!(
+                built.value["route"]["default_domain_resolver"],
+                json!(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn hint_never_applies_to_ip_literal_servers_or_bare_nodes() {
+        use crate::domain::ServerDns;
+        let mut literal = private_node("n1", "192.0.2.11");
+        literal.server_dns = ServerDns::new(vec!["tcp://192.0.2.10:39321".into()], None);
+        let bare = private_node("n2", "public.example.com");
+        let nodes = vec![literal, bare.clone()];
+        let built = build_singbox_config(&nodes, &base_build_options()).unwrap();
+        for node in &nodes {
+            assert!(find_outbound(&built, &outbound_tag(node))
+                .get("domain_resolver")
+                .is_none());
+        }
+        let baseline = build_singbox_config(&[bare], &base_build_options()).unwrap();
+        assert_eq!(built.value["dns"], baseline.value["dns"]);
+    }
+
+    /// Live validation against a real sing-box binary. `check -c` accepts
+    /// both start-up traps of this feature (`detour: direct`, a hostname
+    /// resolver without `domain_resolver`), so the core is actually started
+    /// and must stay up. Ignored by default — requires the dev-tree bundled
+    /// binary (run `scripts/fetch-bundled-core-*` first):
+    /// `cargo test --lib config::builder::tests::live_server_dns_config_starts -- --ignored`
+    #[test]
+    #[ignore = "needs the bundled dev sing-box binary"]
+    fn live_server_dns_config_starts() {
+        use crate::domain::ServerDns;
+        let bin = crate::core::find_bundled_core(None, crate::core::CoreKind::SingBox)
+            .expect("bundled sing-box binary — run the fetch-bundled-core script");
+        let mut pinned = private_node("n1", "edge.node");
+        pinned.server_dns = ServerDns::new(Vec::new(), Some("192.0.2.11".into()));
+        let mut tcp = private_node("n2", "tcp.edge.node");
+        tcp.server_dns = ServerDns::new(
+            vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken".into(),
+                "tcp://192.0.2.10:39321".into(),
+            ],
+            None,
+        );
+        let mut doh = private_node("n3", "doh.edge.node");
+        doh.server_dns =
+            ServerDns::new(vec!["https://doh.edge.example:8443/dns-query".into()], None);
+        let port = 30000 + (std::process::id() % 10000) as u16;
+        let opts = BuildOptions {
+            mixed_port: port,
+            api_port: port + 1,
+            ..base_build_options()
+        };
+        let built = build_singbox_config(&[pinned, tcp, doh], &opts).expect("build");
+        let dir =
+            std::env::temp_dir().join(format!("satelite-server-dns-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("active.json");
+        std::fs::write(&path, built.value.to_string()).unwrap();
+
+        let check = std::process::Command::new(&bin)
+            .args(["check", "-c"])
+            .arg(&path)
+            .output()
+            .expect("spawn sing-box");
+        assert!(
+            check.status.success(),
+            "sing-box check failed:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+
+        // `run` is what rejects the traps `check` lets through — the core
+        // must come up and stay up.
+        let mut child = std::process::Command::new(&bin)
+            .args(["run", "-c"])
+            .arg(&path)
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sing-box run");
+        // A start-up FATAL shows within a few hundred milliseconds; staying
+        // up for three seconds means every server was accepted.
+        let mut uptime = std::time::Duration::ZERO;
+        while uptime < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            uptime += std::time::Duration::from_millis(100);
+            if child.try_wait().expect("wait").is_some() {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("reap sing-box");
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            uptime >= std::time::Duration::from_secs(3),
+            "sing-box exited after {uptime:?}:\n{logs}"
+        );
     }
 }

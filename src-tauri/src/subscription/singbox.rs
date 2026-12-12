@@ -218,6 +218,7 @@ fn parse_outbound(value: &Value) -> Result<ParseOutbound, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     }))
 }
 

@@ -70,6 +70,7 @@ pub fn draft_to_node(
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     }
     .with_computed_id())
 }

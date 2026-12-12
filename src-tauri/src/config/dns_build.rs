@@ -256,6 +256,62 @@ fn hosts_layer(hosts: &HostsConfig) -> Option<(Value, Value)> {
     Some((server, rule))
 }
 
+/// Add static `domain → address` rows to the hosts layer of an already built
+/// `dns` object — the subscription-pinned addresses of node servers (see
+/// `domain::ServerDns`). The user's own Hosts entries win on a collision,
+/// and the server + rule are created when the user has no hosts at all
+/// (same shape [`hosts_layer`] produces). The route-stage overrides are
+/// deliberately not extended: a node server address is resolved by its own
+/// outbound, never seen as a connection destination.
+pub fn extend_hosts_layer(dns: &mut Value, rows: impl IntoIterator<Item = (String, String)>) {
+    let mut rows: Vec<(String, String)> = rows.into_iter().collect();
+    rows.dedup();
+    if rows.is_empty() {
+        return;
+    }
+    // Domain list of the hosts rule, creating the rule (index 0 — hosts
+    // answers must beat every other DNS rule) when the user has no hosts.
+    let Some(rule_domains) = hosts_rule_domains(dns) else {
+        return;
+    };
+    // Taken out of `dns` so the servers array can be borrowed alongside.
+    let mut rule_domains = std::mem::take(rule_domains);
+    let servers = dns
+        .get_mut("servers")
+        .and_then(Value::as_array_mut)
+        .expect("built dns object always has a servers array");
+    if !servers.iter().any(|server| server["type"] == "hosts") {
+        servers.push(json!({ "type": "hosts", "tag": TAG_HOSTS, "predefined": {} }));
+    }
+    let predefined = servers
+        .iter_mut()
+        .find(|server| server["type"] == "hosts")
+        .and_then(|server| server.get_mut("predefined"))
+        .and_then(Value::as_object_mut)
+        .expect("hosts server predefined map");
+    for (domain, address) in rows {
+        if predefined.contains_key(&domain) {
+            continue;
+        }
+        predefined.insert(domain.clone(), json!([address]));
+        rule_domains.push(json!(domain));
+    }
+    *hosts_rule_domains(dns).expect("hosts rule just located") = rule_domains;
+}
+
+/// Mutable domain list of the hosts DNS rule.
+fn hosts_rule_domains(dns: &mut Value) -> Option<&mut Vec<Value>> {
+    let rules = dns.get_mut("rules")?.as_array_mut()?;
+    let index = match rules.iter().position(|rule| rule["server"] == TAG_HOSTS) {
+        Some(index) => index,
+        None => {
+            rules.insert(0, json!({ "domain": [], "server": TAG_HOSTS }));
+            0
+        }
+    };
+    rules[index].get_mut("domain")?.as_array_mut()
+}
+
 /// Global DNS baseline. Unified rule-set DNS rules are prepended later by the
 /// top-level builder and therefore override FakeIP and the unmatched default.
 fn build_default(
@@ -756,5 +812,123 @@ mod tests {
         let route_rules = build_hosts_route_rules(&s.hosts);
         assert_eq!(route_rules[0]["domain"], json!(["xn--fiq228c.com"]));
         assert_eq!(route_rules[0]["override_address"], json!("10.0.0.5"));
+    }
+
+    fn hosts_server_of(dns: &Value) -> Option<&Value> {
+        dns["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|server| server["type"] == "hosts")
+    }
+
+    // Subscription-pinned node server addresses (see `domain::ServerDns`)
+    // join the hosts layer; the user has no hosts of their own here, so the
+    // layer is created in the same shape `hosts_layer` produces.
+    #[test]
+    fn extend_hosts_layer_creates_the_layer_when_the_user_has_none() {
+        let mut built = build_dns_section(&DnsSettings::default(), false, &[]);
+        assert!(hosts_server_of(&built.dns).is_none());
+        let server_count = built.dns["servers"].as_array().unwrap().len();
+
+        extend_hosts_layer(
+            &mut built.dns,
+            vec![
+                ("edge.node".to_string(), "192.0.2.11".to_string()),
+                ("a.example".to_string(), "1.1.1.1".to_string()),
+            ],
+        );
+        let hosts = hosts_server_of(&built.dns).expect("hosts server created");
+        assert_eq!(hosts["tag"], json!(TAG_HOSTS));
+        assert_eq!(hosts["predefined"]["edge.node"], json!(["192.0.2.11"]));
+        assert_eq!(hosts["predefined"]["a.example"], json!(["1.1.1.1"]));
+        // One new server, and the rule that routes names to it comes first.
+        assert_eq!(
+            built.dns["servers"].as_array().unwrap().len(),
+            server_count + 1
+        );
+        assert_eq!(built.dns["rules"][0]["server"], json!(TAG_HOSTS));
+        assert_eq!(
+            built.dns["rules"][0]["domain"],
+            json!(["edge.node", "a.example"])
+        );
+    }
+
+    #[test]
+    fn extend_hosts_layer_merges_into_user_hosts_and_keeps_their_rows() {
+        use crate::domain::{HostsConfig, HostsEntry};
+        let settings = DnsSettings {
+            hosts: HostsConfig {
+                enabled: true,
+                include_system: false,
+                entries: vec![
+                    HostsEntry {
+                        id: "h1".into(),
+                        enabled: true,
+                        domain: "corp.example".into(),
+                        addr: "10.0.0.9".into(),
+                    },
+                    HostsEntry {
+                        id: "h2".into(),
+                        enabled: true,
+                        domain: "shared.example".into(),
+                        addr: "10.0.0.1".into(),
+                    },
+                ],
+            },
+            ..DnsSettings::default()
+        };
+        let mut built = build_dns_section(&settings, false, &[]);
+        let rule_count = built.dns["rules"].as_array().unwrap().len();
+        let server_count = built.dns["servers"].as_array().unwrap().len();
+
+        extend_hosts_layer(
+            &mut built.dns,
+            vec![
+                ("shared.example".to_string(), "9.9.9.9".to_string()),
+                ("edge.node".to_string(), "192.0.2.11".to_string()),
+            ],
+        );
+        let hosts = hosts_server_of(&built.dns).unwrap();
+        assert_eq!(hosts["predefined"]["corp.example"], json!(["10.0.0.9"]));
+        assert_eq!(
+            hosts["predefined"]["shared.example"],
+            json!(["10.0.0.1"]),
+            "the user's row wins"
+        );
+        assert_eq!(hosts["predefined"]["edge.node"], json!(["192.0.2.11"]));
+        assert_eq!(
+            built.dns["rules"].as_array().unwrap().len(),
+            rule_count,
+            "no second hosts rule"
+        );
+        assert_eq!(
+            built.dns["servers"].as_array().unwrap().len(),
+            server_count,
+            "no second hosts server"
+        );
+        assert_eq!(
+            built.dns["rules"][0],
+            json!({ "domain": ["corp.example", "shared.example", "edge.node"], "server": TAG_HOSTS })
+        );
+    }
+
+    #[test]
+    fn extend_hosts_layer_ignores_empty_and_dedups_input() {
+        let mut built = build_dns_section(&DnsSettings::default(), false, &[]);
+        let before = built.dns.clone();
+        extend_hosts_layer(&mut built.dns, Vec::new());
+        assert_eq!(built.dns, before, "nothing to add → nothing changes");
+
+        extend_hosts_layer(
+            &mut built.dns,
+            vec![
+                ("edge.node".to_string(), "192.0.2.11".to_string()),
+                ("edge.node".to_string(), "192.0.2.11".to_string()),
+            ],
+        );
+        let hosts = hosts_server_of(&built.dns).unwrap();
+        assert_eq!(hosts["predefined"].as_object().unwrap().len(), 1);
+        assert_eq!(built.dns["rules"][0]["domain"], json!(["edge.node"]));
     }
 }

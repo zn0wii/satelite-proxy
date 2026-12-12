@@ -20,10 +20,11 @@ use crate::config::builder::{
     rule_set_is_empty_for_config, smart_pool_tags, BuildOptions, BuiltConfig,
 };
 use crate::config::punycode::to_ascii_domain;
+use crate::config::server_dns::{server_hostname, xray_resolver_address};
 use crate::core::kind::CoreKind;
 use crate::domain::{
-    DnsAction, DnsRule, DomainMatcher, OutboundMode, ProtocolConfig, ProxyNode, RuleSet,
-    RuleSetStrategy, RuleTarget, RuleType, Transport, DOMESTIC_DNS_POOL,
+    DnsAction, DnsRule, DnsServerSpec, DomainMatcher, OutboundMode, ProtocolConfig, ProxyNode,
+    RuleSet, RuleSetStrategy, RuleTarget, RuleType, Transport, DOMESTIC_DNS_POOL,
 };
 use crate::error::{AppError, AppResult};
 use serde_json::{json, Map, Value};
@@ -199,7 +200,7 @@ pub fn build_xray_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResult<
         &smart_balancer_tags,
     );
 
-    let dns = build_dns(opts, &opts.rule_sets, &effective_rules);
+    let dns = build_dns(opts, &opts.rule_sets, &effective_rules, &supported);
     let inbounds = build_inbounds(opts);
 
     // TLS ClientHello fragmentation (settings `tls_fragment_xray`), shared
@@ -375,7 +376,10 @@ pub const SIDECAR_INBOUND_PREFIX: &str = "in-sc";
 ///
 /// `tls_fragment` mirrors the main config's `tls_fragment_xray` setting —
 /// delegated nodes dial their real servers here, so the anti-DPI treatment
-/// follows them into the sidecar.
+/// follows them into the sidecar. So do the subscriptions' proxy-server
+/// resolvers (see `domain::ServerDns`): when a delegated node's server needs
+/// one, a minimal DNS module carrying it is added — nothing else is ever
+/// looked up here.
 pub fn build_xray_sidecar_config(
     entries: &[(ProxyNode, u16)],
     tls_fragment: bool,
@@ -430,6 +434,20 @@ pub fn build_xray_sidecar_config(
         )));
     }
 
+    // Resolver traffic of the nodes' own servers egresses direct (it
+    // bootstraps the nodes). The freedom outbound goes last so the first
+    // node stays the default outbound.
+    let (server_dns_servers, server_dns_hosts) =
+        server_dns_entries(entries.iter().map(|(node, _)| node));
+    let has_server_dns = !server_dns_servers.is_empty() || !server_dns_hosts.is_empty();
+    if has_server_dns {
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": [DIRECT_DNS_TAG],
+            "outboundTag": "direct",
+        }));
+    }
+
     // Safety net for traffic that somehow misses a per-inbound rule (there
     // is no selector API, so the sidecar's "current node" is always the
     // first delegated entry).
@@ -443,11 +461,23 @@ pub fn build_xray_sidecar_config(
     if tls_fragment {
         apply_xray_tls_fragment(&mut outbounds);
     }
+    if has_server_dns {
+        outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+    }
 
     let mut config = Map::new();
     config.insert("log".into(), json!({ "loglevel": "warning" }));
     config.insert("inbounds".into(), Value::Array(inbounds));
     config.insert("outbounds".into(), Value::Array(outbounds));
+    if has_server_dns {
+        let mut dns = Map::new();
+        if !server_dns_hosts.is_empty() {
+            dns.insert("hosts".into(), Value::Object(server_dns_hosts));
+        }
+        dns.insert("servers".into(), Value::Array(server_dns_servers));
+        dns.insert("tag".into(), json!(DNS_MODULE_TAG));
+        config.insert("dns".into(), Value::Object(dns));
+    }
     let mut routing = Map::new();
     routing.insert("domainStrategy".into(), json!("AsIs"));
     routing.insert("rules".into(), Value::Array(rules));
@@ -788,6 +818,7 @@ fn build_dns(
     opts: &BuildOptions,
     sets: &[RuleSet],
     effective_rules: &[crate::domain::Rule],
+    nodes: &[ProxyNode],
 ) -> Value {
     // Classify domains per resolver: remote (untagged server → via proxy) and
     // domestic (tagged direct server → direct egress).
@@ -880,6 +911,13 @@ fn build_dns(
                 );
             }
         }
+    }
+
+    // Node server addresses the subscriptions pin outright join the same
+    // map; the user's own rows win on a collision.
+    let (server_dns_servers, server_dns_hosts) = server_dns_entries(nodes.iter());
+    for (server, address) in server_dns_hosts {
+        hosts.entry(server).or_insert(address);
     }
 
     let use_fakeip = opts.tun_enabled && opts.dns.fake_ip.enabled;
@@ -989,6 +1027,7 @@ fn build_dns(
     if use_fakeip {
         servers.push(json!("fakedns"));
     }
+    servers.extend(server_dns_servers);
 
     let mut dns = Map::new();
     if !hosts.is_empty() {
@@ -1003,6 +1042,69 @@ fn build_dns(
         );
     }
     Value::Object(dns)
+}
+
+/// Subscription-declared resolvers for node server addresses (see
+/// `domain::ServerDns`): `(dns.servers entries, dns.hosts rows)`.
+///
+/// A static address pins its server under `dns.hosts`. Otherwise each
+/// resolver becomes one server entry carrying every server hostname it
+/// resolves in `domains`. Xray answers a name from the entries whose list
+/// matches it, tried in order — so entries are emitted rank by rank (every
+/// node's first-choice resolver before any second choice, see
+/// `ServerDns::ranked_specs`). `skipFallback` keeps them off every other
+/// query and the direct tag sends their own traffic direct: resolving a
+/// node's server bootstraps that node.
+fn server_dns_entries<'a>(
+    nodes: impl Iterator<Item = &'a ProxyNode>,
+) -> (Vec<Value>, Map<String, Value>) {
+    let mut hosts = Map::new();
+    // `(address, port)` → server hostnames, in emission order.
+    let mut entries: Vec<(Value, Vec<String>)> = Vec::new();
+    // A pinned address settles the server; its resolver list is unused.
+    let resolvers: Vec<(&ProxyNode, Vec<DnsServerSpec>)> = nodes
+        .filter_map(|node| {
+            let dns = node.server_dns_hint()?;
+            match &dns.host {
+                Some(address) => {
+                    hosts
+                        .entry(server_hostname(&node.server))
+                        .or_insert_with(|| json!(address));
+                    None
+                }
+                None => Some((node, dns.ranked_specs())),
+            }
+        })
+        .collect();
+    let ranks = resolvers
+        .iter()
+        .map(|(_, specs)| specs.len())
+        .max()
+        .unwrap_or(0);
+    for rank in 0..ranks {
+        for (node, specs) in &resolvers {
+            let server = server_hostname(&node.server);
+            let address = xray_resolver_address(&specs[rank]);
+            match entries.iter_mut().find(|(seen, _)| *seen == address) {
+                Some((_, domains)) => {
+                    if !domains.contains(&server) {
+                        domains.push(server);
+                    }
+                }
+                None => entries.push((address, vec![server])),
+            }
+        }
+    }
+    let servers = entries
+        .into_iter()
+        .map(|(mut address, domains)| {
+            address["domains"] = json!(domains);
+            address["skipFallback"] = json!(true);
+            address["tag"] = json!(DIRECT_DNS_TAG);
+            address
+        })
+        .collect();
+    (servers, hosts)
 }
 
 // —— outbounds ——
@@ -1046,6 +1148,19 @@ fn node_to_xray_outbound(node: &ProxyNode) -> AppResult<Value> {
     obj.insert("settings".into(), settings);
     if let Some(stream) = stream_settings(node) {
         obj.insert("streamSettings".into(), stream);
+    }
+    // The subscription declares a private resolver for this server (see
+    // `domain::ServerDns`): make the outbound resolve its own server address
+    // through the built-in DNS, which carries that resolver for this name —
+    // left alone, Xray hands the name to the system resolver.
+    if node.server_dns_hint().is_some() {
+        let mut stream = match obj.remove("streamSettings") {
+            Some(Value::Object(stream)) => stream,
+            _ => Map::new(),
+        };
+        let sockopt = stream.entry("sockopt").or_insert_with(|| json!({}));
+        sockopt["domainStrategy"] = json!("UseIP");
+        obj.insert("streamSettings".into(), Value::Object(stream));
     }
     Ok(Value::Object(obj))
 }
@@ -1444,6 +1559,7 @@ mod tests {
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
         .with_computed_id()
     }
@@ -1474,6 +1590,7 @@ mod tests {
             bypass_lan: true,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         }
@@ -2614,6 +2731,7 @@ mod tests {
                 raw: None,
                 latency_ms: None,
                 latency_at: None,
+                server_dns: None,
             }
             .with_computed_id()
         }
@@ -3202,6 +3320,7 @@ mod tests {
             bypass_lan: false,
             tun_interface_name: None,
             sidecar: None,
+            probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         };
@@ -3258,5 +3377,207 @@ mod tests {
             .and_then(|k| k.get("dialerProxy"))
             .map(|v| v == "fragment-out")
             .unwrap_or(false)));
+    }
+
+    // A private-domain airport declares its own resolvers for node servers.
+    // Xray resolves an outbound's server address through its built-in DNS
+    // only when the outbound asks (`sockopt.domainStrategy`), and the
+    // built-in DNS must then carry a server for that name.
+    #[test]
+    fn hinted_node_resolves_its_server_through_the_builtin_dns() {
+        use crate::domain::ServerDns;
+        let mut hinted = vless_node("hinted", None);
+        hinted.server = "edge.node".into();
+        hinted.server_dns = ServerDns::new(
+            vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken#DIRECT".into(),
+                "tcp://192.0.2.10:39321".into(),
+            ],
+            None,
+        );
+        let mut pinned = vless_node("pinned", None);
+        pinned.server = "pinned.edge.node".into();
+        pinned.server_dns = ServerDns::new(
+            vec!["tcp://192.0.2.10:39321".into()],
+            Some("192.0.2.11".into()),
+        );
+        let plain = vless_node("plain", None);
+        let mut bare_tcp = vless_node("bare-tcp", None);
+        bare_tcp.tls = None;
+        let baseline =
+            build_xray_config(&[plain.clone(), bare_tcp.clone()], &default_opts()).unwrap();
+        let built = build_xray_config(&[hinted, pinned, plain, bare_tcp], &default_opts()).unwrap();
+
+        let servers = built.value["dns"]["servers"].as_array().unwrap();
+        let private: Vec<&Value> = servers
+            .iter()
+            .filter(|server| server["tag"] == "direct-dns" && server.get("domains").is_some())
+            .collect();
+        // Rank by rank: the first choice of every node before any second
+        // choice (Xray tries matching servers in order).
+        assert_eq!(
+            private
+                .iter()
+                .map(|server| server["address"].clone())
+                .collect::<Vec<_>>(),
+            vec![
+                json!("tcp://192.0.2.10:39321"),
+                json!("https://pb-dns.example.com:8443/dns-query/t0ken"),
+            ]
+        );
+        for server in &private {
+            assert_eq!(server["domains"], json!(["edge.node"]));
+            assert_eq!(
+                server["skipFallback"],
+                json!(true),
+                "never a fallback for other names"
+            );
+        }
+        assert_eq!(
+            servers.len(),
+            baseline.value["dns"]["servers"].as_array().unwrap().len() + 2
+        );
+        assert_eq!(
+            built.value["dns"]["hosts"]["pinned.edge.node"],
+            json!("192.0.2.11")
+        );
+
+        // Outbounds are told apart by the server they dial: the fixture
+        // nodes share no id, so tags are only meaningful inside the build.
+        fn outbound_for<'a>(built: &'a BuiltConfig, server: &str) -> &'a Value {
+            built.value["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|outbound| {
+                    outbound["protocol"] == "vless"
+                        && outbound["settings"]["vnext"][0]["address"] == server
+                })
+                .unwrap_or_else(|| panic!("outbound dialing {server} emitted"))
+        }
+        assert_eq!(
+            outbound_for(&built, "edge.node")["streamSettings"]["sockopt"]["domainStrategy"],
+            json!("UseIP")
+        );
+        // A pinned address resolves through the built-in DNS as well.
+        assert_eq!(
+            outbound_for(&built, "pinned.edge.node")["streamSettings"]["sockopt"]["domainStrategy"],
+            json!("UseIP")
+        );
+        // Nodes without a hint are untouched.
+        assert_eq!(
+            outbound_for(&built, "example.com")
+                .get("streamSettings")
+                .and_then(|stream| stream.get("sockopt")),
+            None
+        );
+
+        // A plain TCP node without TLS has no streamSettings object at all —
+        // the strategy creates one when the node carries a hint, and only
+        // then.
+        let mut bare_hinted = vless_node("bare-hinted", None);
+        bare_hinted.tls = None;
+        bare_hinted.server = "bare.edge.node".into();
+        bare_hinted.server_dns = ServerDns::new(vec!["tcp://192.0.2.10:39321".into()], None);
+        let built = build_xray_config(&[bare_hinted], &default_opts()).unwrap();
+        assert_eq!(
+            built.value["outbounds"][0]["streamSettings"],
+            json!({ "sockopt": { "domainStrategy": "UseIP" } })
+        );
+        let mut bare_plain = vless_node("bare-plain", None);
+        bare_plain.tls = None;
+        let built = build_xray_config(&[bare_plain], &default_opts()).unwrap();
+        assert!(built.value["outbounds"][0].get("streamSettings").is_none());
+    }
+
+    #[test]
+    fn sidecar_gains_a_minimal_dns_module_only_when_needed() {
+        use crate::domain::ServerDns;
+        let plain = vless_node("plain", None);
+        let bare = build_xray_sidecar_config(&[(plain, 20890u16)], false).unwrap();
+        assert!(bare.value.get("dns").is_none());
+        assert!(!bare.value["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|outbound| outbound["tag"] == "direct"));
+
+        let mut hinted = vless_node("hinted", None);
+        hinted.server = "edge.node".into();
+        hinted.server_dns = ServerDns::new(vec!["tcp://192.0.2.10:39321".into()], None);
+        let tag = outbound_tag(&hinted);
+        let built = build_xray_sidecar_config(&[(hinted, 20890u16)], false).unwrap();
+        let dns = &built.value["dns"];
+        assert_eq!(dns["tag"], json!("dns-module"));
+        assert_eq!(
+            dns["servers"],
+            json!([{
+                "address": "tcp://192.0.2.10:39321",
+                "domains": ["edge.node"],
+                "skipFallback": true,
+                "tag": "direct-dns",
+            }])
+        );
+        let outbounds = built.value["outbounds"].as_array().unwrap();
+        // The freedom outbound goes last: the first node stays the default.
+        assert_eq!(outbounds.last().unwrap()["tag"], json!("direct"));
+        assert_eq!(outbounds.last().unwrap()["protocol"], json!("freedom"));
+        assert_eq!(outbounds[0]["tag"], json!(tag));
+        assert_eq!(
+            outbounds[0]["streamSettings"]["sockopt"]["domainStrategy"],
+            json!("UseIP")
+        );
+        let rules = built.value["routing"]["rules"].as_array().unwrap();
+        // Resolver traffic egresses direct, ahead of the catch-all rule.
+        assert_eq!(rules[rules.len() - 2]["inboundTag"], json!(["direct-dns"]));
+        assert_eq!(rules[rules.len() - 2]["outboundTag"], json!("direct"));
+        assert_eq!(rules[rules.len() - 1]["outboundTag"], json!(tag));
+    }
+
+    /// Real Xray must accept the emitted DNS server addresses (every
+    // transport we can emit) in both configs.
+    /// `cargo test --lib config::xray::tests::live_server_dns_validates -- --ignored`
+    #[test]
+    #[ignore = "needs the bundled dev xray binary"]
+    fn live_server_dns_validates() {
+        use crate::domain::ServerDns;
+        let bin = crate::core::find_bundled_core(None, CoreKind::Xray)
+            .expect("bundled xray binary — run the fetch-bundled-xray script");
+        // Valid-format x25519 key so the REALITY parser accepts it — same
+        // fixture discipline as the other live tests.
+        let live_node = |name: &str| {
+            let mut node = vless_node(name, None);
+            if let Some(tls) = node.tls.as_mut() {
+                tls.reality_public_key = Some("a".repeat(43));
+            }
+            node
+        };
+        let mut hinted = live_node("hinted");
+        hinted.server = "edge.node".into();
+        hinted = hinted.with_computed_id();
+        hinted.server_dns = ServerDns::new(
+            vec![
+                "https://pb-dns.example.com:8443/dns-query/t0ken#DIRECT".into(),
+                "tcp://192.0.2.10:39321".into(),
+                "1.1.1.1:5353".into(),
+                "tls://dot.example.com".into(),
+                "quic://doq.example.com:853".into(),
+            ],
+            None,
+        );
+        let mut pinned = live_node("pinned");
+        pinned.server = "pinned.edge.node".into();
+        pinned = pinned.with_computed_id();
+        pinned.server_dns = ServerDns::new(Vec::new(), Some("192.0.2.11".into()));
+        let main = build_xray_config(&[hinted.clone(), pinned.clone()], &default_opts())
+            .expect("main build");
+        if let Err(core_err) = xray_test_accepts(&bin, &main.value) {
+            panic!("xray run -test rejected the main config:\n{core_err}");
+        }
+        let side = build_xray_sidecar_config(&[(hinted, 20890u16), (pinned, 20891u16)], false)
+            .expect("sidecar build");
+        if let Err(core_err) = xray_test_accepts(&bin, &side.value) {
+            panic!("xray run -test rejected the sidecar config:\n{core_err}");
+        }
     }
 }

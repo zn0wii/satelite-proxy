@@ -77,6 +77,13 @@ pub fn write_raw_subscription(app_data_dir: &Path, id: &str, body: &str) -> AppR
     Ok(())
 }
 
+/// Stored raw document of a subscription — `None` when no snapshot exists.
+pub fn read_raw_subscription(app_data_dir: &Path, id: &str) -> Option<String> {
+    fs::read_to_string(raw_subscription_path(app_data_dir, id))
+        .ok()
+        .filter(|body| !body.trim().is_empty())
+}
+
 pub fn remove_raw_subscription(app_data_dir: &Path, id: &str) {
     let _ = fs::remove_file(raw_subscription_path(app_data_dir, id));
 }

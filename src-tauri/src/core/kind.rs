@@ -428,6 +428,7 @@ type: ss
             ),
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         }
     }
 
@@ -641,6 +642,7 @@ type: ss
                 raw: None,
                 latency_ms: None,
                 latency_at: None,
+                server_dns: None,
             }
             .with_computed_id()
         }
@@ -739,6 +741,7 @@ type: ss
             raw: None,
             latency_ms: None,
             latency_at: None,
+            server_dns: None,
         };
         assert!(!CoreKind::Xray.supports_node(&hy2_obfs));
         if let ProtocolConfig::Hysteria2 { obfs, .. } = &mut hy2_obfs.config {

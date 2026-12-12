@@ -137,6 +137,7 @@ fn parse_http_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -181,6 +182,7 @@ fn parse_hysteria_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -210,6 +212,7 @@ fn parse_shadowtls_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -251,6 +254,7 @@ fn parse_ssh_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -289,6 +293,7 @@ fn parse_naive_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -327,6 +332,7 @@ fn parse_tor_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -413,6 +419,7 @@ fn parse_ss_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -561,6 +568,7 @@ fn parse_vmess_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -678,6 +686,7 @@ fn parse_vless_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -777,6 +786,7 @@ fn parse_trojan_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -855,6 +865,7 @@ fn parse_snell_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -916,6 +927,7 @@ fn parse_anytls_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -987,6 +999,7 @@ fn parse_hysteria2_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -1055,6 +1068,7 @@ fn parse_tuic_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 
@@ -1089,6 +1103,7 @@ fn parse_socks_uri(line: &str) -> Result<ProxyNode, String> {
         raw: None,
         latency_ms: None,
         latency_at: None,
+        server_dns: None,
     })
 }
 

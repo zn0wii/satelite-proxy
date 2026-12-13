@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getProxyStatus,
   getSettings,
@@ -63,32 +63,55 @@ export function SimpleConnectPage({ onGoServers, onGoTraffic }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
+  // Bookkeeping for the status poll below (these callbacks keep [] deps):
+  // the node id the latest node load resolved to, that load while in
+  // flight, and the node in use the poll last acted on.
+  const loadedIdRef = useRef<string | null>(null);
+  const nodeLoadRef = useRef<Promise<void> | null>(null);
+  const followedIdRef = useRef<string | null>(null);
+
+  const reloadNode = useCallback((): Promise<void> => {
+    const run = (async () => {
+      try {
+        const [settings, nodes, subList] = await Promise.all([
+          getSettings().catch(() => null),
+          listAllNodes().catch(() => [] as ProxyNode[]),
+          listSubscriptions().catch(() => [] as SubscriptionView[]),
+        ]);
+        const id = settings?.current_node_id;
+        loadedIdRef.current = id ?? null;
+        setNode(id ? (nodes.find((n) => n.id === id) ?? null) : nodes[0] ?? null);
+        setNodeCount(nodes.length);
+        setSubs(subList);
+        setNodeReady(true);
+      } catch (e) {
+        setError(typeof e === "string" ? e : String(e));
+        setNodeReady(true);
+      }
+    })();
+    nodeLoadRef.current = run;
+    return run;
+  }, []);
+
   const reloadStatus = useCallback(async () => {
     try {
       const status = await getProxyStatus().catch(() => null);
       setProxy(status);
+      // Smart switch / kernel auto-select move the node in use without this
+      // page reloading — follow it, so the name, latency and subscription
+      // on show all belong to the node actually in use (the pro dashboard's
+      // poll does the same).
+      const nid = status?.current_node_id ?? null;
+      if (nid && nid !== followedIdRef.current) {
+        followedIdRef.current = nid;
+        // A load already running may be about to land on this very node.
+        if (nodeLoadRef.current) await nodeLoadRef.current;
+        if (nid !== loadedIdRef.current) await reloadNode();
+      }
     } catch (e) {
       setError(typeof e === "string" ? e : String(e));
     }
-  }, []);
-
-  const reloadNode = useCallback(async () => {
-    try {
-      const [settings, nodes, subList] = await Promise.all([
-        getSettings().catch(() => null),
-        listAllNodes().catch(() => [] as ProxyNode[]),
-        listSubscriptions().catch(() => [] as SubscriptionView[]),
-      ]);
-      const id = settings?.current_node_id;
-      setNode(id ? (nodes.find((n) => n.id === id) ?? null) : nodes[0] ?? null);
-      setNodeCount(nodes.length);
-      setSubs(subList);
-      setNodeReady(true);
-    } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
-      setNodeReady(true);
-    }
-  }, []);
+  }, [reloadNode]);
 
   const reload = useCallback(async () => {
     const statusP = reloadStatus();
@@ -237,6 +260,14 @@ export function SimpleConnectPage({ onGoServers, onGoTraffic }: Props) {
             .join(" · ")
         : t("dashboard.desc");
 
+  // Owning subscription of the node in use — the same inline
+  // `名字(id:末4位)` format as the node hover card and group headers.
+  // Absent for custom configs and for nodes without a subscription.
+  const nodeSub =
+    running && !customRuntime
+      ? subLabel(node?.subscription_name, node?.subscription_id)
+      : undefined;
+
   return (
     <div className="simple-page simple-connect">
       {error && (
@@ -289,6 +320,14 @@ export function SimpleConnectPage({ onGoServers, onGoTraffic }: Props) {
               heroSub
             )}
           </p>
+          {nodeSub && (
+            <p
+              className="dash-hero-sub"
+              title={t("dashboard.currentNodeSub", { name: nodeSub })}
+            >
+              {t("dashboard.currentNodeSub", { name: nodeSub })}
+            </p>
+          )}
         </div>
         {/* Contextual info centered under the icon: running → live traffic;
             stopped → enabled profile + capture mode. */}

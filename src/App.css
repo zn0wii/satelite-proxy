@@ -2953,6 +2953,41 @@ button.node-card:disabled,
   color: var(--accent-blue);
 }
 
+/* Subscription pool — still the proxied (blue) family, like node / filter. */
+.ruleset-strategy-label.strategy-subscription {
+  color: var(--accent-blue);
+}
+
+/* Subscription name next to a subscription-pool set's strategy label. The
+   base badge is uppercased micro-caps for short tags; a profile name is
+   ordinary text and can be long, so it reads normally and clips. */
+.ruleset-subscription-label {
+  max-width: 9.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 0.72rem;
+}
+
+/* Compound pool (subscription + keyword narrowing): the `+a -b` summary
+   sits after the profile name inside the same chip and clips on its own, so
+   the name stays readable; the chip itself gets a little more room. */
+.ruleset-subscription-label:has(.ruleset-subscription-keywords) {
+  max-width: 12rem;
+}
+
+.ruleset-subscription-keywords {
+  display: inline-block;
+  max-width: 6rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  opacity: 0.8;
+}
+
 .ruleset-origin-label.origin-remote {
   color: var(--success);
 }
@@ -2993,6 +3028,27 @@ button.node-card:disabled,
   white-space: nowrap;
   display: inline-block;
   vertical-align: bottom;
+}
+
+.pill.target-subscription {
+  background: color-mix(in srgb, var(--accent-blue) 14%, transparent);
+  color: var(--accent-blue);
+  max-width: 18rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: bottom;
+}
+
+/* Route pickers carry the most options of any segmented control in these
+   modals (eight in the edit dialog, incl. "Subscription"). Trim the side
+   padding so English labels stay on one line inside the 560px new-set
+   modal, where the natural width would otherwise graze the content box. */
+.rules-route-seg .glass-seg-btn,
+.edit-set-route-block .glass-seg-btn {
+  padding-left: 0.5rem !important;
+  padding-right: 0.5rem !important;
 }
 
 .pill.target-stale {
@@ -6490,7 +6546,8 @@ tr.dns-diag-tr:hover {
 
 .dash-hero-copy .dash-kicker,
 .dash-hero-copy .dash-hero-title,
-.dash-hero-copy .dash-hero-desc {
+.dash-hero-copy .dash-hero-desc,
+.dash-hero-copy .dash-hero-sub {
   position: relative;
   z-index: 2;
 }
@@ -6531,6 +6588,22 @@ tr.dns-diag-tr:hover {
   color: var(--muted);
   font-family: var(--mono);
   max-width: 36rem;
+}
+
+/* Running hero: the subscription the node in use belongs to, on its own
+   line under "protocol · latency" — the copy column is too narrow to append
+   it there (the name was ellipsized away). One line: a long name ellipsizes
+   at its end, the full text stays on hover. */
+.dash-hero-sub {
+  margin: 0.2rem 0 0;
+  font-size: 0.78rem;
+  color: var(--text);
+  opacity: 0.72;
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: min(36rem, 100%);
 }
 
 .dash-hero-actions {
@@ -8256,6 +8329,15 @@ button.active-soft {
 .simple-dash-copy .dash-hero-desc {
   margin-top: 0.12rem;
   font-size: 0.9rem;
+}
+
+/* The copy block is centered, but an overflowing single line must clip at
+   its end only — centered text would lose its start off the left edge. The
+   line itself is still centered by the column while it fits. */
+.simple-dash-copy .dash-hero-sub {
+  margin-top: 0.16rem;
+  font-size: 0.84rem;
+  text-align: left;
 }
 
 /* Contextual info centered under the hero icon: running → live traffic;

@@ -753,6 +753,9 @@ export interface RuleSetSummary {
   /** When strategy is `chain`: whole-set chain id. */
   chain_id?: string | null;
   chain_name?: string | null;
+  /** When strategy is `subscription`: whole-set subscription id (+ name snapshot). */
+  subscription_id?: string | null;
+  subscription_name?: string | null;
   dns_strategy: RuleSetDnsStrategy;
   /** Restorable by Reset: only the bundled remote rule sets. */
   resettable: boolean;
@@ -760,15 +763,19 @@ export interface RuleSetSummary {
 }
 
 /** Whole-set route strategies. `node` (pinned node), `filter`
- *  (keyword-filtered pool), and `chain` (multi-hop chain) are whole-set pins
- *  whose parameters live on the set level; `smart` (Mixed) keeps per-rule
- *  decisions. */
+ *  (keyword-filtered pool), `subscription` (pool of one subscription's
+ *  nodes), and `chain` (multi-hop chain) are whole-set pins whose
+ *  parameters live on the set level; `smart` (Mixed) keeps per-rule
+ *  decisions. A `subscription` pool may additionally carry
+ *  `smart_include`/`smart_exclude` as an optional narrowing — the compound
+ *  "subscription + whitelist" rule. */
 export type RuleSetStrategy =
   | "proxy"
   | "direct"
   | "block"
   | "node"
   | "filter"
+  | "subscription"
   | "chain"
   | "smart";
 export type RuleSetDnsStrategy = "local" | "domestic" | "remote";
@@ -814,21 +821,34 @@ export interface RuleSet {
   node_id?: string | null;
   /** Snapshot name at pin time (stale UI when id missing). */
   node_name?: string | null;
-  /** When strategy is `filter`: whitelist keywords (OR). Empty = all nodes. */
+  /** When strategy is `filter` (always) or `subscription` (optional
+   *  narrowing): whitelist keywords (OR). Empty = all nodes. */
   smart_include?: string[];
-  /** When strategy is `filter`: blacklist keywords (OR). */
+  /** When strategy is `filter` (always) or `subscription` (optional
+   *  narrowing): blacklist keywords (OR). */
   smart_exclude?: string[];
   /** When strategy is `chain`: whole-set chain id. */
   chain_id?: string | null;
   /** Snapshot name at pin time (stale UI when id missing). */
   chain_name?: string | null;
+  /** When strategy is `subscription`: the subscription whose nodes form the pool. */
+  subscription_id?: string | null;
+  /** Snapshot name at pin time (stale UI when the subscription is gone). */
+  subscription_name?: string | null;
   dns_strategy: RuleSetDnsStrategy;
   remote?: RemoteRuleSetConfig | null;
   dns_rules: DnsRule[];
   rules: Rule[];
 }
 
-export type RuleTarget = "direct" | "proxy" | "block" | "node" | "smart" | "chain";
+export type RuleTarget =
+  | "direct"
+  | "proxy"
+  | "block"
+  | "node"
+  | "smart"
+  | "subscription"
+  | "chain";
 
 export interface Rule {
   id: string;
@@ -841,14 +861,20 @@ export interface Rule {
   node_id?: string | null;
   /** Snapshot name at save time (stale UI when id missing). */
   node_name?: string | null;
-  /** Smart mode whitelist: name must contain any keyword (OR). Empty = no whitelist. */
+  /** Smart-mode whitelist: name must contain any keyword (OR). Empty = no
+   *  whitelist. Also narrows a `subscription`-target rule when given. */
   smart_include?: string[];
-  /** Smart mode blacklist: name containing any keyword is skipped (OR). */
+  /** Smart-mode blacklist: name containing any keyword is skipped (OR).
+   *  Also narrows a `subscription`-target rule when given. */
   smart_exclude?: string[];
   /** When target is `chain`: chain id to route through. */
   chain_id?: string | null;
   /** Snapshot name at save time (stale UI when id missing). */
   chain_name?: string | null;
+  /** When target is `subscription`: the subscription whose nodes form the pool. */
+  subscription_id?: string | null;
+  /** Snapshot name at save time (stale UI when the subscription is gone). */
+  subscription_name?: string | null;
 }
 
 /** How a [[NodePool]] selects its member nodes. */

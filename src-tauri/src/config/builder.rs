@@ -40,6 +40,10 @@ pub struct BuildOptions {
     pub rules: Vec<Rule>,
     /// Enabled unified sets in match-priority order.
     pub rule_sets: Vec<RuleSet>,
+    /// Node id → owning subscription id, over the nodes passed to the
+    /// generator. Feeds subscription-scoped node pools
+    /// (`RuleTarget::Subscription`); empty means no node belongs to any.
+    pub node_subscriptions: std::collections::HashMap<String, String>,
     /// Reusable node pools, referenced by chain hops (and, in the future,
     /// directly by rules). Always passed in full — pools don't have an
     /// enabled/disabled flag, unlike rule sets.
@@ -329,10 +333,21 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
             "default": selected_tag,
         }));
     }
-    // Per-rule smart selectors (keyword-filtered node pools).
-    outbounds.extend(build_smart_rule_selectors(&effective_rules, nodes, &tags));
-    // Whole-set keyword pools for Filter-strategy sets (local + remote).
-    outbounds.extend(build_filter_set_selectors(&opts.rule_sets, nodes, &tags));
+    // Per-rule pools: keyword-filtered and subscription-scoped node pools.
+    outbounds.extend(build_smart_rule_selectors(
+        &effective_rules,
+        nodes,
+        &tags,
+        &opts.node_subscriptions,
+    ));
+    // Whole-set pools for Filter / explicit node pool / Subscription sets
+    // (local + remote).
+    outbounds.extend(build_filter_set_selectors(
+        &opts.rule_sets,
+        nodes,
+        &tags,
+        &opts.node_subscriptions,
+    ));
     // Named node pools (Proxy Chain feature) — selectors must precede the
     // chain outbounds below, which detour into them by tag.
     outbounds.extend(build_pool_selectors(&opts.pools, nodes, &tags));
@@ -401,8 +416,13 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
         nodes,
         &[&outbounds, &node_endpoints],
     );
-    let (rule_set_defs, grouped_route_rules, grouped_dns_rules) =
-        build_grouped_rule_sets(&opts.rule_sets, nodes, &tags, &chain_entry_tags);
+    let (rule_set_defs, grouped_route_rules, grouped_dns_rules) = build_grouped_rule_sets(
+        &opts.rule_sets,
+        nodes,
+        &tags,
+        &chain_entry_tags,
+        &opts.node_subscriptions,
+    );
     if let Some(dns_rules) = built_dns.dns.get_mut("rules").and_then(Value::as_array_mut) {
         for rule in grouped_dns_rules.into_iter().rev() {
             dns_rules.insert(0, rule);
@@ -514,6 +534,7 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
                 nodes,
                 &tags,
                 &chain_entry_tags,
+                &opts.node_subscriptions,
             ));
         } else {
             route_rules.extend(grouped_route_rules);
@@ -709,10 +730,11 @@ pub(crate) fn effective_route_rules(sets: &[RuleSet], fallback: &[Rule]) -> Vec<
         .iter()
         .filter(|set| set.enabled && set.remote.is_none())
     {
-        // Filter sets and explicit node-pool sets route through one
-        // whole-set group; letting their rules through here would spawn
-        // per-rule selectors that nothing references (dead outbounds).
-        if set.strategy == RuleSetStrategy::Filter || set.is_node_pool() {
+        // Whole-set pools (Filter / explicit node pool / subscription pool)
+        // route through one whole-set group; letting their rules through
+        // here would spawn per-rule selectors that nothing references (dead
+        // outbounds).
+        if set.is_pool() {
             continue;
         }
         let mut rules = set.rules.clone();
@@ -724,6 +746,8 @@ pub(crate) fn effective_route_rules(sets: &[RuleSet], fallback: &[Rule]) -> Vec<
                 rule.node_name = None;
                 rule.smart_include.clear();
                 rule.smart_exclude.clear();
+                rule.subscription_id = None;
+                rule.subscription_name = None;
             } else {
                 clamp_rule_pin_to_set(set, &mut rule);
             }
@@ -738,7 +762,9 @@ pub(crate) fn effective_route_rules(sets: &[RuleSet], fallback: &[Rule]) -> Vec<
 /// Clamp a rule's node/smart pin to the whole-set strategy. Plain sets
 /// (proxy/direct/block) collapse pins to the strategy target; Node sets pin
 /// to the set-level node; Filter sets rewrite the keywords to the set-level
-/// filters. Smart (Mixed) sets keep per-rule decisions untouched.
+/// filters; Subscription sets take the set-level subscription and its
+/// optional keyword narrowing. Smart (Mixed) sets keep per-rule decisions
+/// untouched.
 pub(crate) fn clamp_rule_pin_to_set(set: &RuleSet, rule: &mut Rule) {
     if set.strategy == RuleSetStrategy::Smart
         || matches!(
@@ -763,7 +789,22 @@ pub(crate) fn clamp_rule_pin_to_set(set: &RuleSet, rule: &mut Rule) {
             rule.smart_include = set.smart_include.clone();
             rule.smart_exclude = set.smart_exclude.clone();
         }
+        RuleSetStrategy::Subscription => {
+            rule.target = RuleTarget::Subscription;
+            rule.subscription_id = set.subscription_id.clone();
+            rule.subscription_name = set.subscription_name.clone();
+            // Set-level narrowing is authoritative: a per-rule keyword list
+            // left over from a Mixed phase must not narrow the whole-set pool.
+            rule.smart_include = set.smart_include.clone();
+            rule.smart_exclude = set.smart_exclude.clone();
+        }
         _ => rule.target = RuleTarget::Proxy,
+    }
+    // Only the subscription strategy keeps a subscription reference — a
+    // leftover from an earlier strategy must not resurface as one.
+    if set.strategy != RuleSetStrategy::Subscription {
+        rule.subscription_id = None;
+        rule.subscription_name = None;
     }
 }
 
@@ -795,6 +836,7 @@ fn build_grouped_rule_sets(
     nodes: &[ProxyNode],
     tags: &[String],
     chain_entry_tags: &std::collections::HashMap<String, String>,
+    node_subscriptions: &NodeSubscriptions,
 ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let mut definitions = Vec::new();
     let mut route_rules = Vec::new();
@@ -843,23 +885,31 @@ fn build_grouped_rule_sets(
 
         // Local sets route per rule: each rule's own target wins. Under a
         // plain strategy the per-rule choice is proxy/direct/block only —
-        // node/smart pins (e.g. left over from an earlier smart phase) are
-        // clamped to the set strategy, Node/Filter sets clamp them to the
-        // set-level pin / keyword pool. `set_rule_set_strategy` and the batch
-        // path retarget all rules on flip, so a plain set stays uniform unless
-        // the user deliberately mixes per-rule routes. Remote sets have no
-        // local rules and keep their single set-level route.
+        // node/smart/subscription pins (e.g. left over from an earlier smart
+        // phase) are clamped to the set strategy; Node/Filter/Subscription
+        // sets clamp them to the set-level pin / keyword pool / subscription
+        // pool. `set_rule_set_strategy` and the batch path retarget all
+        // rules on flip, so a plain set stays uniform unless the user
+        // deliberately mixes per-rule routes. Remote sets have no local
+        // rules and keep their single set-level route.
         if set.remote.is_none() {
             route_local_set_grouped(
                 set,
                 nodes,
                 tags,
                 chain_entry_tags,
+                node_subscriptions,
                 &mut definitions,
                 &mut route_rules,
             );
         } else {
-            route_rules.push(remote_set_route_rule(set, nodes, tags, chain_entry_tags));
+            route_rules.push(remote_set_route_rule(
+                set,
+                nodes,
+                tags,
+                chain_entry_tags,
+                node_subscriptions,
+            ));
         }
 
         if skip_dns_rule {
@@ -879,37 +929,35 @@ fn build_grouped_rule_sets(
     (definitions, route_rules, dns_rules)
 }
 
-/// Whole-set route rule for a remote set. Node pins and Filter pools fall
-/// back to the main `proxy` group when the pin is stale / the keyword pool is
-/// empty (no selector is emitted in that case either — see
-/// `build_filter_set_selectors`).
+/// Whole-set route rule for a remote set. Node pins and whole-set pools
+/// (keyword / explicit node / subscription) fall back to the main `proxy`
+/// group when the pin is stale / the pool is empty (no selector is emitted
+/// in that case either — see `build_filter_set_selectors`).
 fn remote_set_route_rule(
     set: &RuleSet,
     nodes: &[ProxyNode],
     tags: &[String],
     chain_entry_tags: &std::collections::HashMap<String, String>,
+    node_subscriptions: &NodeSubscriptions,
 ) -> Value {
     if set.strategy == RuleSetStrategy::Block {
         return json!({ "rule_set": [set.id], "action": "reject" });
     }
+    let pool_outbound = |members: Vec<String>| {
+        if members.is_empty() {
+            "proxy".to_string()
+        } else {
+            set.smart_set_outbound_tag()
+        }
+    };
     let outbound = match set.strategy {
         RuleSetStrategy::Direct => "direct".to_string(),
         RuleSetStrategy::Node if set.is_node_pool() => {
-            let pool = explicit_set_pool_tags(set, nodes, tags);
-            if pool.is_empty() {
-                "proxy".to_string()
-            } else {
-                set.smart_set_outbound_tag()
-            }
+            pool_outbound(set_pool_tags(set, nodes, tags, node_subscriptions))
         }
         RuleSetStrategy::Node => node_pin_outbound(set.node_id.as_deref(), nodes, tags),
-        RuleSetStrategy::Filter => {
-            let pool = filter_pool_tags(&set.smart_include, &set.smart_exclude, nodes, tags);
-            if pool.is_empty() {
-                "proxy".to_string()
-            } else {
-                set.smart_set_outbound_tag()
-            }
+        RuleSetStrategy::Filter | RuleSetStrategy::Subscription => {
+            pool_outbound(set_pool_tags(set, nodes, tags, node_subscriptions))
         }
         RuleSetStrategy::Chain => set
             .chain_id
@@ -941,47 +989,135 @@ fn node_pin_outbound(node_id: Option<&str>, nodes: &[ProxyNode], tags: &[String]
 /// best-known member. Stale ids (subscription changed / node removed) are
 /// dropped silently; an empty result makes callers fall back to `proxy`.
 pub fn explicit_set_pool_tags(set: &RuleSet, nodes: &[ProxyNode], tags: &[String]) -> Vec<String> {
-    let mut pool: Vec<(u32, String)> = set
-        .node_ids
-        .iter()
-        .filter_map(|id| nodes.iter().find(|n| &n.id == id))
-        .filter_map(|n| {
-            let tag = outbound_tag(n);
-            if tags.iter().any(|t| t == &tag) {
-                Some((n.latency_ms.unwrap_or(u32::MAX / 4), tag))
-            } else {
-                None
-            }
-        })
-        .collect();
+    sort_pool_tags(
+        set.node_ids
+            .iter()
+            .filter_map(|id| nodes.iter().find(|n| n.id == *id))
+            .filter_map(|n| live_pool_member(n, tags))
+            .collect(),
+    )
+}
+
+/// `(latency, tag)` for a node that is part of the generated outbounds.
+fn live_pool_member(node: &ProxyNode, tags: &[String]) -> Option<(u32, String)> {
+    let tag = outbound_tag(node);
+    tags.iter()
+        .any(|t| t == &tag)
+        .then(|| (node.latency_ms.unwrap_or(u32::MAX / 4), tag))
+}
+
+/// Finish a pool: best historical latency first, so the pool group's default
+/// is the best-known member. Stable — equally-scored members keep node order.
+fn sort_pool_tags(mut pool: Vec<(u32, String)>) -> Vec<String> {
     pool.sort_by_key(|(lat, _)| *lat);
     pool.into_iter().map(|(_, tag)| tag).collect()
 }
 
-/// Whole-set pool selectors for Filter-strategy sets and explicit
-/// node-pool sets (local + remote): one pool group per set, tagged like a
-/// per-rule smart selector (`smart-<id prefix>` — set ids never collide with
-/// rule hash ids) so smart_switch can probe/switch it through a stand-in rule
-/// with the same id.
+/// Node id → owning subscription id, over the nodes a generator received.
+/// Feeds subscription-scoped pools ([`subscription_pool_tags`]).
+pub type NodeSubscriptions = std::collections::HashMap<String, String>;
+
+/// Member outbound tags of a subscription pool: every node of
+/// `subscription_id` that is part of the generated config, narrowed by the
+/// optional keyword filters (`include` / `exclude`, same semantics as
+/// keyword pools — both empty = the whole subscription), latency-sorted like
+/// keyword pools. An empty result — subscription missing, disabled, none of
+/// its nodes served by this core, or nothing left after the filters — makes
+/// callers fall back to `proxy`.
+pub fn subscription_pool_tags(
+    subscription_id: Option<&str>,
+    include: &[String],
+    exclude: &[String],
+    nodes: &[ProxyNode],
+    tags: &[String],
+    node_subscriptions: &NodeSubscriptions,
+) -> Vec<String> {
+    let Some(subscription_id) = subscription_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    sort_pool_tags(
+        nodes
+            .iter()
+            .filter(|n| {
+                node_subscriptions
+                    .get(&n.id)
+                    .is_some_and(|sub| sub == subscription_id)
+            })
+            .filter(|n| crate::domain::name_matches_keywords(&n.name, include, exclude))
+            .filter_map(|n| live_pool_member(n, tags))
+            .collect(),
+    )
+}
+
+/// Member tags of a rule's own pool — the per-rule keyword pool (`Smart`) or
+/// subscription pool (`Subscription`, optionally keyword-narrowed). Empty for
+/// every other target and for an empty pool.
+pub fn rule_pool_tags(
+    rule: &Rule,
+    nodes: &[ProxyNode],
+    tags: &[String],
+    node_subscriptions: &NodeSubscriptions,
+) -> Vec<String> {
+    match rule.target {
+        RuleTarget::Smart => smart_pool_tags(rule, nodes, tags),
+        RuleTarget::Subscription => subscription_pool_tags(
+            rule.subscription_id.as_deref(),
+            &rule.smart_include,
+            &rule.smart_exclude,
+            nodes,
+            tags,
+            node_subscriptions,
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// Member tags of a whole-set pool (`RuleSet::is_pool`: keyword Filter,
+/// explicit node pool, or subscription pool). Empty for non-pool sets and
+/// for an empty pool.
+pub fn set_pool_tags(
+    set: &RuleSet,
+    nodes: &[ProxyNode],
+    tags: &[String],
+    node_subscriptions: &NodeSubscriptions,
+) -> Vec<String> {
+    if set.is_node_pool() {
+        explicit_set_pool_tags(set, nodes, tags)
+    } else if set.strategy == RuleSetStrategy::Subscription {
+        subscription_pool_tags(
+            set.subscription_id.as_deref(),
+            &set.smart_include,
+            &set.smart_exclude,
+            nodes,
+            tags,
+            node_subscriptions,
+        )
+    } else if set.strategy == RuleSetStrategy::Filter {
+        filter_pool_tags(&set.smart_include, &set.smart_exclude, nodes, tags)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whole-set pool selectors for Filter-strategy sets, explicit node-pool
+/// sets and subscription-pool sets (local + remote): one pool group per set,
+/// tagged like a per-rule smart selector (`smart-<id prefix>` — set ids never
+/// collide with rule hash ids) so smart_switch can probe/switch it through a
+/// stand-in rule with the same id.
 fn build_filter_set_selectors(
     sets: &[RuleSet],
     nodes: &[ProxyNode],
     tags: &[String],
+    node_subscriptions: &NodeSubscriptions,
 ) -> Vec<Value> {
     let mut out = Vec::new();
-    for set in sets.iter().filter(|set| {
-        set.enabled && (set.strategy == RuleSetStrategy::Filter || set.is_node_pool())
-    }) {
+    for set in sets.iter().filter(|set| set.enabled && set.is_pool()) {
         // Sets that contribute nothing to the config never reach a route
         // rule; a selector for them would be a dead outbound.
         if rule_set_is_empty_for_config(set) {
             continue;
         }
-        let pool = if set.is_node_pool() {
-            explicit_set_pool_tags(set, nodes, tags)
-        } else {
-            filter_pool_tags(&set.smart_include, &set.smart_exclude, nodes, tags)
-        };
+        let pool = set_pool_tags(set, nodes, tags, node_subscriptions);
         if pool.is_empty() {
             continue;
         }
@@ -1006,18 +1142,16 @@ fn route_local_set_grouped(
     nodes: &[ProxyNode],
     tags: &[String],
     chain_entry_tags: &std::collections::HashMap<String, String>,
+    node_subscriptions: &NodeSubscriptions,
     definitions: &mut Vec<Value>,
     route_rules: &mut Vec<Value>,
 ) {
-    // Filter sets route every smart-pool rule through one whole-set selector
-    // (falling back to `proxy` on an empty pool) instead of per-rule tags;
-    // explicit node-pool sets do the same with their hand-picked members.
-    let pool_key = if set.strategy == RuleSetStrategy::Filter || set.is_node_pool() {
-        let pool = if set.is_node_pool() {
-            explicit_set_pool_tags(set, nodes, tags)
-        } else {
-            filter_pool_tags(&set.smart_include, &set.smart_exclude, nodes, tags)
-        };
+    // Whole-set pools route every follow-the-set rule through one whole-set
+    // selector (falling back to `proxy` on an empty pool) instead of
+    // per-rule tags: keyword Filter, explicit node pool and subscription
+    // pool alike.
+    let pool_key = if set.is_pool() {
+        let pool = set_pool_tags(set, nodes, tags, node_subscriptions);
         Some(format!(
             "route:{}",
             if pool.is_empty() {
@@ -1042,25 +1176,28 @@ fn route_local_set_grouped(
         let key = if rule.target == RuleTarget::Block {
             "reject".to_string()
         } else if let Some(key) = pool_key.as_ref() {
-            // Whole-set pool: Filter rules clamp to Smart, node-pool rules to
-            // Node — either way the set-level group wins over per-rule tags.
-            let matches_pool = if set.is_node_pool() {
-                rule.target == RuleTarget::Node
-            } else {
-                rule.target == RuleTarget::Smart
+            // Whole-set pool: the rule target that follows the set (Node for
+            // an explicit pool, Smart for a keyword pool, Subscription for a
+            // subscription pool) resolves to the set-level group; anything
+            // else keeps its own per-rule route.
+            let follows_pool = match set.strategy {
+                RuleSetStrategy::Node => rule.target == RuleTarget::Node,
+                RuleSetStrategy::Filter => rule.target == RuleTarget::Smart,
+                RuleSetStrategy::Subscription => rule.target == RuleTarget::Subscription,
+                _ => false,
             };
-            if matches_pool {
+            if follows_pool {
                 key.clone()
             } else {
                 format!(
                     "route:{}",
-                    resolve_rule_outbound(&rule, nodes, tags, chain_entry_tags)
+                    resolve_rule_outbound(&rule, nodes, tags, chain_entry_tags, node_subscriptions,)
                 )
             }
         } else {
             format!(
                 "route:{}",
-                resolve_rule_outbound(&rule, nodes, tags, chain_entry_tags)
+                resolve_rule_outbound(&rule, nodes, tags, chain_entry_tags, node_subscriptions)
             )
         };
         if let Some((_, rules)) = groups.iter_mut().find(|(group, _)| group == &key) {
@@ -1205,6 +1342,7 @@ fn build_route_rules(
     nodes: &[ProxyNode],
     tags: &[String],
     chain_entry_tags: &std::collections::HashMap<String, String>,
+    node_subscriptions: &NodeSubscriptions,
 ) -> Vec<Value> {
     let mut sorted: Vec<&Rule> = rules.iter().filter(|r| r.enabled).collect();
     sorted.sort_by_key(|r| r.ord);
@@ -1220,7 +1358,8 @@ fn build_route_rules(
             if matches!(r.rule_type, RuleType::Geoip) {
                 return None;
             }
-            let outbound = resolve_rule_outbound(r, nodes, tags, chain_entry_tags);
+            let outbound =
+                resolve_rule_outbound(r, nodes, tags, chain_entry_tags, node_subscriptions);
             // sing-box matches wire-format QNAME/SNI, which is always ASCII.
             // domain_keyword is a substring match — Punycode-encoding it
             // would break that semantic, so it's left as-is.
@@ -1252,6 +1391,7 @@ fn resolve_rule_outbound(
     nodes: &[ProxyNode],
     tags: &[String],
     chain_entry_tags: &std::collections::HashMap<String, String>,
+    node_subscriptions: &NodeSubscriptions,
 ) -> String {
     use crate::domain::RuleTarget;
     match r.target {
@@ -1261,8 +1401,11 @@ fn resolve_rule_outbound(
         // Stale pins (subscription updated / node removed / sub disabled) fall
         // back to the main `proxy` group inside node_pin_outbound.
         RuleTarget::Node => node_pin_outbound(r.node_id.as_deref(), nodes, tags),
-        RuleTarget::Smart => {
-            let pool = smart_pool_tags(r, nodes, tags);
+        // Per-rule pools: keyword-filtered or subscription-scoped. An empty
+        // pool (no keyword match / subscription gone or disabled) falls back
+        // to the main `proxy` group.
+        RuleTarget::Smart | RuleTarget::Subscription => {
+            let pool = rule_pool_tags(r, nodes, tags, node_subscriptions);
             if pool.is_empty() {
                 RuleTarget::Proxy.outbound_tag().into()
             } else {
@@ -1291,20 +1434,13 @@ pub fn filter_pool_tags(
     nodes: &[ProxyNode],
     tags: &[String],
 ) -> Vec<String> {
-    let mut pool: Vec<(u32, String)> = nodes
-        .iter()
-        .filter(|n| crate::domain::name_matches_keywords(&n.name, include, exclude))
-        .filter_map(|n| {
-            let tag = outbound_tag(n);
-            if tags.iter().any(|t| t == &tag) {
-                Some((n.latency_ms.unwrap_or(u32::MAX / 4), tag))
-            } else {
-                None
-            }
-        })
-        .collect();
-    pool.sort_by_key(|(lat, _)| *lat);
-    pool.into_iter().map(|(_, tag)| tag).collect()
+    sort_pool_tags(
+        nodes
+            .iter()
+            .filter(|n| crate::domain::name_matches_keywords(&n.name, include, exclude))
+            .filter_map(|n| live_pool_member(n, tags))
+            .collect(),
+    )
 }
 
 /// Member outbound tags for one [`NodePool`], resolved against the current
@@ -1561,24 +1697,25 @@ fn build_chain_outbounds(
 }
 
 /// Nodes matching smart filters (for probe / UI).
-fn build_smart_rule_selectors(rules: &[Rule], nodes: &[ProxyNode], tags: &[String]) -> Vec<Value> {
-    use crate::domain::RuleTarget;
+fn build_smart_rule_selectors(
+    rules: &[Rule],
+    nodes: &[ProxyNode],
+    tags: &[String],
+    node_subscriptions: &NodeSubscriptions,
+) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for r in rules
-        .iter()
+    for r in rules.iter().filter(|r| {
         // Empty-payload rules never reach a route rule-set, so their selector
         // would be a dead outbound — skipping keeps "empty set ⇒ no config
         // output" true for restart-skipping decisions.
-        .filter(|r| {
-            r.enabled && !r.payload.trim().is_empty() && matches!(r.target, RuleTarget::Smart)
-        })
-    {
+        r.enabled && !r.payload.trim().is_empty() && r.target.is_pool()
+    }) {
         let group = r.smart_outbound_tag();
         if !seen.insert(group.clone()) {
             continue;
         }
-        let pool = smart_pool_tags(r, nodes, tags);
+        let pool = rule_pool_tags(r, nodes, tags, node_subscriptions);
         if pool.is_empty() {
             continue;
         }
@@ -2358,6 +2495,7 @@ mod tests {
     #[test]
     fn colliding_node_ids_yield_unique_outbound_tags() {
         let opts = || BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -2487,6 +2625,7 @@ mod tests {
         let built = build_singbox_config(
             &[node],
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -2548,8 +2687,13 @@ mod tests {
             .to_string();
         set.remote.as_mut().unwrap().local_path = Some(local_path.clone());
         let tag = set.id.clone();
-        let (definitions, routes, dns) =
-            build_grouped_rule_sets(&[set.clone()], &[], &[], &Default::default());
+        let (definitions, routes, dns) = build_grouped_rule_sets(
+            &[set.clone()],
+            &[],
+            &[],
+            &Default::default(),
+            &Default::default(),
+        );
 
         assert_eq!(definitions[0]["tag"], tag);
         assert_eq!(definitions[0]["type"], "local");
@@ -2564,7 +2708,7 @@ mod tests {
 
         set.remote.as_mut().unwrap().format = "binary".into();
         let (binary_definitions, _, _) =
-            build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert_eq!(binary_definitions[0]["format"], "binary");
     }
 
@@ -2593,7 +2737,8 @@ mod tests {
             );
             set.dns_strategy = dns_strategy;
             let tag = set.id.clone();
-            let (_, routes, dns) = build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+            let (_, routes, dns) =
+                build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
             assert_eq!(
                 routes[0],
                 json!({ "rule_set": [tag.clone()], "action": "route", "outbound": outbound })
@@ -2623,7 +2768,8 @@ mod tests {
         // resolution never has a destination IP to test ip_cidr against, so
         // the reference is dead weight even where sing-box merely tolerates
         // it (pre-1.14) rather than rejecting it outright (1.14+).
-        let (_, routes, dns) = build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+        let (_, routes, dns) =
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert_eq!(routes.len(), 1);
         assert_eq!(dns.len(), 0, "{}", tag);
     }
@@ -2644,7 +2790,8 @@ mod tests {
         );
         remote.contains_ip = Some(false);
 
-        let (_, routes, dns) = build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+        let (_, routes, dns) =
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert_eq!(routes.len(), 1);
         // Domain-only remote set keeps its DNS-side reference — this is how
         // "route through proxy uses remote DNS" stays expressed.
@@ -2669,7 +2816,8 @@ mod tests {
         );
         assert_eq!(remote.contains_ip, None);
 
-        let (_, routes, dns) = build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+        let (_, routes, dns) =
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert_eq!(routes.len(), 1);
         assert_eq!(dns.len(), 1);
     }
@@ -2697,7 +2845,8 @@ mod tests {
                 set
             })
             .collect();
-        let (_, routes, dns) = build_grouped_rule_sets(&sets, &[], &[], &Default::default());
+        let (_, routes, dns) =
+            build_grouped_rule_sets(&sets, &[], &[], &Default::default(), &Default::default());
         assert_eq!(routes.len(), 3);
         let dns_tags: Vec<&str> = dns
             .iter()
@@ -2726,7 +2875,8 @@ mod tests {
                 .to_string(),
         );
         remote.contains_ip = Some(false);
-        let (_, _, dns) = build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+        let (_, _, dns) =
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert!(dns.is_empty());
     }
 
@@ -2743,7 +2893,8 @@ mod tests {
         );
         set.strategy = RuleSetStrategy::Direct;
 
-        let (_, routes, dns) = build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+        let (_, routes, dns) =
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert_eq!(
             dns.len(),
             0,
@@ -2773,7 +2924,8 @@ mod tests {
         );
         set.strategy = RuleSetStrategy::Proxy;
 
-        let (_, routes, dns) = build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+        let (_, routes, dns) =
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert_eq!(dns.len(), 0);
         assert!(!routes.is_empty(), "route-side reference is unaffected");
     }
@@ -2812,7 +2964,7 @@ mod tests {
 
         let tag = set.id.clone();
         let (definitions, routes, dns) =
-            build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0]["type"], "inline");
         assert_eq!(
@@ -2868,7 +3020,7 @@ mod tests {
 
         for set in [no_rules, disabled_only, blank_payload, wildcard_only] {
             let (definitions, routes, dns) =
-                build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+                build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
             assert!(definitions.is_empty(), "empty set must not be registered");
             assert!(routes.is_empty(), "empty set must not be routed");
             assert!(dns.is_empty(), "empty set must not get DNS rules");
@@ -2894,7 +3046,7 @@ mod tests {
         set.rules[1].enabled = false;
 
         let (definitions, routes, dns) =
-            build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         assert!(definitions.is_empty());
         assert!(routes.is_empty());
         assert!(dns.is_empty());
@@ -2928,7 +3080,7 @@ mod tests {
         set.strategy = RuleSetStrategy::Proxy;
 
         let (definitions, routes, _dns) =
-            build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         // Parent (DNS) + one child per distinct outbound: proxy, direct, reject.
         assert_eq!(definitions.len(), 4);
         let outbounds: Vec<(String, String)> = routes
@@ -2968,7 +3120,7 @@ mod tests {
         set.strategy = RuleSetStrategy::Direct;
 
         let (_definitions, routes, _dns) =
-            build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         // Both pins clamp to the set strategy: a single direct route group.
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0]["action"], "route");
@@ -2997,15 +3149,26 @@ mod tests {
                 .to_string(),
         );
 
-        let (_, routes, _) =
-            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[set.clone()],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0]["outbound"], tags[0]);
 
         // Stale pin (node removed from the subscription) → main proxy group.
         let mut stale = set;
         stale.node_id = Some("gone".into());
-        let (_, routes, _) = build_grouped_rule_sets(&[stale], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[stale],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(routes[0]["outbound"], "proxy");
     }
 
@@ -3029,14 +3192,20 @@ mod tests {
 
         let group = set.smart_set_outbound_tag();
         let tag = set.id.clone();
-        let (_, routes, _) =
-            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[set.clone()],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(
             routes[0],
             json!({ "rule_set": [tag], "action": "route", "outbound": group })
         );
 
-        let selectors = build_filter_set_selectors(&[set.clone()], &nodes, &tags);
+        let selectors =
+            build_filter_set_selectors(&[set.clone()], &nodes, &tags, &Default::default());
         assert_eq!(selectors.len(), 1);
         assert_eq!(selectors[0]["tag"], group);
         assert_eq!(selectors[0]["outbounds"], json!(tags));
@@ -3046,10 +3215,17 @@ mod tests {
         // and emit no dead selector.
         let mut empty = set;
         empty.smart_include = vec![" nonexistent ".into()];
-        let (_, routes, _) =
-            build_grouped_rule_sets(&[empty.clone()], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[empty.clone()],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(routes[0]["outbound"], "proxy");
-        assert!(build_filter_set_selectors(&[empty], &nodes, &tags).is_empty());
+        assert!(
+            build_filter_set_selectors(&[empty], &nodes, &tags, &Default::default()).is_empty()
+        );
     }
 
     #[test]
@@ -3074,14 +3250,20 @@ mod tests {
 
         let group = set.smart_set_outbound_tag();
         let tag = set.id.clone();
-        let (_, routes, _) =
-            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[set.clone()],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(
             routes[0],
             json!({ "rule_set": [tag], "action": "route", "outbound": group })
         );
 
-        let selectors = build_filter_set_selectors(&[set.clone()], &nodes, &tags);
+        let selectors =
+            build_filter_set_selectors(&[set.clone()], &nodes, &tags, &Default::default());
         assert_eq!(selectors.len(), 1);
         assert_eq!(selectors[0]["tag"], group);
         assert_eq!(selectors[0]["outbounds"], json!(tags));
@@ -3090,10 +3272,17 @@ mod tests {
         // no dead selector.
         let mut stale = set;
         stale.node_ids = vec!["gone-1".into(), "gone-2".into()];
-        let (_, routes, _) =
-            build_grouped_rule_sets(&[stale.clone()], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[stale.clone()],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(routes[0]["outbound"], "proxy");
-        assert!(build_filter_set_selectors(&[stale], &nodes, &tags).is_empty());
+        assert!(
+            build_filter_set_selectors(&[stale], &nodes, &tags, &Default::default()).is_empty()
+        );
     }
 
     #[test]
@@ -3123,8 +3312,13 @@ mod tests {
 
         // Uniform group keeps the classic parent-tag shape, routed to the pin.
         let tag = set.id.clone();
-        let (_, routes, _) =
-            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[set.clone()],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0]["rule_set"], json!([tag]));
         assert_eq!(routes[0]["outbound"], tags[0]);
@@ -3132,7 +3326,13 @@ mod tests {
         // Stale pin → whole set falls back to the proxy group.
         let mut stale = set;
         stale.node_id = Some("gone".into());
-        let (_, routes, _) = build_grouped_rule_sets(&[stale], &nodes, &tags, &Default::default());
+        let (_, routes, _) = build_grouped_rule_sets(
+            &[stale],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(routes[0]["outbound"], "proxy");
     }
 
@@ -3159,8 +3359,13 @@ mod tests {
         // the parent tag carries the route, referencing the whole-set selector.
         let group = set.smart_set_outbound_tag();
         let tag = set.id.clone();
-        let (definitions, routes, _) =
-            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default());
+        let (definitions, routes, _) = build_grouped_rule_sets(
+            &[set.clone()],
+            &nodes,
+            &tags,
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(definitions.len(), 1, "no child rule-sets for uniform pool");
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0]["rule_set"], json!([tag]));
@@ -3168,9 +3373,516 @@ mod tests {
 
         // Selector is emitted exactly once, and per-rule smart selectors stay
         // out (effective_route_rules skips Filter sets entirely).
-        assert_eq!(build_filter_set_selectors(&[set], &nodes, &tags).len(), 1);
+        assert_eq!(
+            build_filter_set_selectors(&[set], &nodes, &tags, &Default::default()).len(),
+            1
+        );
         let effective = effective_route_rules(&[RuleSet::new_user("本地过滤", vec![])], &[]);
         assert!(effective.is_empty());
+    }
+
+    // ---- Subscription pools ------------------------------------------------
+
+    /// Three nodes over two profiles: `a1`/`a2` belong to `sub-a`, `b1` to
+    /// `sub-b`. Returns the nodes, their tags and the node → subscription map
+    /// (what `AppStore::enabled_node_subscriptions` hands the generator).
+    fn subscription_fixture() -> (Vec<ProxyNode>, Vec<String>, NodeSubscriptions) {
+        let mut a1 = sample_node("a1", "A-1");
+        a1.latency_ms = Some(120);
+        let mut a2 = sample_node("a2", "A-2");
+        a2.latency_ms = Some(80);
+        let mut b1 = sample_node("b1", "B-1");
+        b1.latency_ms = Some(10);
+        let nodes = vec![a1, a2, b1];
+        let tags = node_tags(&nodes);
+        let subs: NodeSubscriptions = [("a1", "sub-a"), ("a2", "sub-a"), ("b1", "sub-b")]
+            .into_iter()
+            .map(|(node, sub)| (node.to_string(), sub.to_string()))
+            .collect();
+        (nodes, tags, subs)
+    }
+
+    /// A whole-set subscription pool over `sub-a`, shaped the way the store
+    /// writes one (`batch_set_rule_targets`): every rule carries the
+    /// subscription ref and the subscription target.
+    fn subscription_set(name: &str, payloads: &[&str]) -> RuleSet {
+        let rules = payloads
+            .iter()
+            .enumerate()
+            .map(|(index, payload)| {
+                let mut rule = Rule::new(
+                    RuleType::DomainSuffix,
+                    payload.to_string(),
+                    RuleTarget::Subscription,
+                    10 + index as i32 * 10,
+                );
+                rule.subscription_id = Some("sub-a".into());
+                rule.subscription_name = Some("机场 A".into());
+                rule
+            })
+            .collect();
+        let mut set = RuleSet::new_user(name, rules);
+        set.strategy = RuleSetStrategy::Subscription;
+        set.subscription_id = Some("sub-a".into());
+        set.subscription_name = Some("机场 A".into());
+        set
+    }
+
+    #[test]
+    fn subscription_pool_holds_only_that_subscriptions_nodes_latency_sorted() {
+        let (nodes, tags, subs) = subscription_fixture();
+        let none: Vec<String> = Vec::new();
+        // Only sub-a's nodes, best historical latency first — b1 is faster
+        // but belongs to another subscription.
+        let expected = vec![tags[1].clone(), tags[0].clone()];
+        assert_eq!(
+            subscription_pool_tags(Some("sub-a"), &none, &none, &nodes, &tags, &subs),
+            expected
+        );
+        assert_eq!(
+            subscription_pool_tags(Some(" sub-a "), &none, &none, &nodes, &tags, &subs),
+            expected,
+            "the id is trimmed like every other pin"
+        );
+        assert_eq!(
+            subscription_pool_tags(Some("sub-b"), &none, &none, &nodes, &tags, &subs),
+            vec![tags[2].clone()]
+        );
+
+        let set = subscription_set("机场 A", &["a.com"]);
+        assert!(set.is_pool());
+        assert_eq!(set_pool_tags(&set, &nodes, &tags, &subs), expected);
+        assert_eq!(
+            rule_pool_tags(&set.rules[0], &nodes, &tags, &subs),
+            expected
+        );
+
+        // Unknown subscription, a blank id, or none at all → empty pool, and
+        // callers fall back to the main proxy group.
+        assert!(
+            subscription_pool_tags(Some("sub-gone"), &none, &none, &nodes, &tags, &subs).is_empty()
+        );
+        assert!(subscription_pool_tags(Some("  "), &none, &none, &nodes, &tags, &subs).is_empty());
+        assert!(subscription_pool_tags(None, &none, &none, &nodes, &tags, &subs).is_empty());
+        // A disabled subscription contributes no nodes — the store map only
+        // lists enabled ones — so the very same lookup yields an empty pool.
+        let sub_b_enabled: NodeSubscriptions = [("b1", "sub-b")]
+            .into_iter()
+            .map(|(n, s)| (n.into(), s.into()))
+            .collect();
+        assert!(
+            subscription_pool_tags(Some("sub-a"), &none, &none, &nodes, &tags, &sub_b_enabled)
+                .is_empty()
+        );
+        assert_eq!(
+            subscription_pool_tags(Some("sub-b"), &none, &none, &nodes, &tags, &sub_b_enabled),
+            vec![tags[2].clone()]
+        );
+    }
+
+    /// The subscription fixture with names a keyword can actually tell
+    /// apart: both profiles carry an HK node, sub-a also a JP one.
+    fn keyword_subscription_fixture() -> (Vec<ProxyNode>, Vec<String>, NodeSubscriptions) {
+        let (mut nodes, tags, subs) = subscription_fixture();
+        nodes[0].name = "HK · A".into();
+        nodes[1].name = "JP · A".into();
+        nodes[2].name = "HK · B".into();
+        (nodes, tags, subs)
+    }
+
+    fn keywords(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn subscription_pool_narrows_by_keywords_within_the_subscription() {
+        let (nodes, tags, subs) = keyword_subscription_fixture();
+        let none: Vec<String> = Vec::new();
+        // Whitelist narrows inside the subscription, case-insensitively.
+        assert_eq!(
+            subscription_pool_tags(
+                Some("sub-a"),
+                &keywords(&["hk"]),
+                &none,
+                &nodes,
+                &tags,
+                &subs
+            ),
+            vec![tags[0].clone()]
+        );
+        // Blacklist alone (empty whitelist = everything, minus the hits).
+        assert_eq!(
+            subscription_pool_tags(
+                Some("sub-a"),
+                &none,
+                &keywords(&["jp"]),
+                &nodes,
+                &tags,
+                &subs
+            ),
+            vec![tags[0].clone()]
+        );
+        // Whitelist keywords are OR-ed: both of sub-a's nodes come back,
+        // latency-sorted — and still without sub-b's matching node.
+        assert_eq!(
+            subscription_pool_tags(
+                Some("sub-a"),
+                &keywords(&["hk", "jp"]),
+                &none,
+                &nodes,
+                &tags,
+                &subs
+            ),
+            vec![tags[1].clone(), tags[0].clone()]
+        );
+        // Nothing left → empty pool → the caller falls back to `proxy`.
+        assert!(subscription_pool_tags(
+            Some("sub-a"),
+            &keywords(&["sg"]),
+            &none,
+            &nodes,
+            &tags,
+            &subs
+        )
+        .is_empty());
+        // A blacklist hit always wins over the whitelist.
+        assert!(subscription_pool_tags(
+            Some("sub-a"),
+            &keywords(&["hk"]),
+            &keywords(&["a"]),
+            &nodes,
+            &tags,
+            &subs
+        )
+        .is_empty());
+        // No keywords = the whole subscription, exactly as before.
+        assert_eq!(
+            subscription_pool_tags(Some("sub-a"), &none, &none, &nodes, &tags, &subs),
+            vec![tags[1].clone(), tags[0].clone()]
+        );
+    }
+
+    #[test]
+    fn compound_subscription_set_routes_whole_set_through_the_narrowed_selector() {
+        let (nodes, tags, subs) = keyword_subscription_fixture();
+        let mut set = subscription_set("机场 A", &["a.com", "b.com"]);
+        set.smart_include = keywords(&["HK"]);
+        // A per-rule keyword list left over from a Mixed phase must not
+        // narrow (or widen) the whole-set pool — the set-level list wins.
+        set.rules[0].smart_include = keywords(&["ZZZ"]);
+
+        let group = set.smart_set_outbound_tag();
+        let tag = set.id.clone();
+        let (definitions, routes, _) =
+            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default(), &subs);
+        assert_eq!(definitions.len(), 1, "a uniform compound set stays one set");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["rule_set"], json!([tag]));
+        assert_eq!(routes[0]["outbound"], group);
+
+        let selectors = build_filter_set_selectors(&[set.clone()], &nodes, &tags, &subs);
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors[0]["tag"], group);
+        assert_eq!(selectors[0]["outbounds"], json!([tags[0].clone()]));
+
+        let mut clamped = set.rules[0].clone();
+        clamp_rule_pin_to_set(&set, &mut clamped);
+        assert_eq!(clamped.target, RuleTarget::Subscription);
+        assert_eq!(clamped.smart_include, keywords(&["HK"]));
+        assert_eq!(clamped.subscription_id.as_deref(), Some("sub-a"));
+
+        // Nothing in the subscription matches → no selector, `proxy` route.
+        set.smart_include = keywords(&["SG"]);
+        let (_, routes, _) =
+            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default(), &subs);
+        assert_eq!(routes[0]["outbound"], "proxy");
+        assert!(build_filter_set_selectors(&[set], &nodes, &tags, &subs).is_empty());
+    }
+
+    #[test]
+    fn per_rule_compound_pool_in_mixed_set_gets_its_own_selector() {
+        let (nodes, tags, subs) = keyword_subscription_fixture();
+        let mut narrowed = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        narrowed.subscription_id = Some("sub-a".into());
+        narrowed.smart_include = keywords(&["HK"]);
+        narrowed.id = Rule::compute_id(
+            RuleType::DomainSuffix,
+            "tv.com",
+            RuleTarget::Subscription,
+            None,
+            &narrowed.smart_include,
+            &[],
+            None,
+            Some("sub-a"),
+        );
+        // Same payload and subscription, no narrowing: a different rule id,
+        // hence a different pool group.
+        let mut whole = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            20,
+        );
+        whole.subscription_id = Some("sub-a".into());
+        whole.id = Rule::compute_id(
+            RuleType::DomainSuffix,
+            "tv.com",
+            RuleTarget::Subscription,
+            None,
+            &[],
+            &[],
+            None,
+            Some("sub-a"),
+        );
+        assert_ne!(narrowed.id, whole.id);
+
+        let mut set = RuleSet::new_user("混合", vec![narrowed.clone(), whole.clone()]);
+        set.strategy = RuleSetStrategy::Smart;
+        let effective = effective_route_rules(&[set], &[]);
+        let selectors = build_smart_rule_selectors(&effective, &nodes, &tags, &subs);
+        assert_eq!(selectors.len(), 2);
+        assert_eq!(selectors[0]["tag"], json!(narrowed.smart_outbound_tag()));
+        assert_eq!(selectors[0]["outbounds"], json!([tags[0].clone()]));
+        assert_eq!(selectors[1]["tag"], json!(whole.smart_outbound_tag()));
+        assert_eq!(
+            selectors[1]["outbounds"],
+            json!([tags[1].clone(), tags[0].clone()])
+        );
+    }
+
+    #[test]
+    fn remote_subscription_set_routes_whole_set_through_subscription_selector() {
+        let (nodes, tags, subs) = subscription_fixture();
+        let mut set = RuleSet::new_remote(
+            "海外订阅池",
+            "https://example.com/pool.json",
+            RuleTarget::Subscription,
+        );
+        // `new_remote` derives the strategy from the target.
+        assert_eq!(set.strategy, RuleSetStrategy::Subscription);
+        assert_eq!(set.dns_strategy, crate::domain::RuleSetDnsStrategy::Remote);
+        set.subscription_id = Some("sub-a".into());
+        set.remote.as_mut().unwrap().local_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+        );
+
+        let group = set.smart_set_outbound_tag();
+        let tag = set.id.clone();
+        let (_, routes, _) =
+            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default(), &subs);
+        assert_eq!(
+            routes[0],
+            json!({ "rule_set": [tag], "action": "route", "outbound": group })
+        );
+        let selectors = build_filter_set_selectors(&[set.clone()], &nodes, &tags, &subs);
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors[0]["tag"], group);
+        assert_eq!(
+            selectors[0]["outbounds"],
+            json!([tags[1].clone(), tags[0].clone()])
+        );
+        assert_eq!(selectors[0]["default"], tags[1]);
+
+        // Subscription disabled → absent from the node → subscription map →
+        // proxy fallback and no dead selector.
+        let none = NodeSubscriptions::new();
+        let (_, routes, _) =
+            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default(), &none);
+        assert_eq!(routes[0]["outbound"], "proxy");
+        assert!(build_filter_set_selectors(&[set], &nodes, &tags, &none).is_empty());
+    }
+
+    #[test]
+    fn local_subscription_set_routes_through_one_whole_set_selector() {
+        let (nodes, tags, subs) = subscription_fixture();
+        let mut set = subscription_set("本地订阅", &["a.com", "b.com"]);
+        // Stale per-rule pins from an earlier strategy clamp into the pool.
+        set.rules[0].target = RuleTarget::Node;
+        set.rules[0].node_id = Some("gone".into());
+
+        // One group for the whole set: the parent tag carries the route,
+        // referencing the whole-set selector.
+        let group = set.smart_set_outbound_tag();
+        let tag = set.id.clone();
+        let (definitions, routes, _) =
+            build_grouped_rule_sets(&[set.clone()], &nodes, &tags, &Default::default(), &subs);
+        assert_eq!(
+            definitions.len(),
+            1,
+            "no child rule-sets for a uniform pool"
+        );
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["rule_set"], json!([tag]));
+        assert_eq!(routes[0]["outbound"], group);
+        assert_eq!(
+            build_filter_set_selectors(&[set.clone()], &nodes, &tags, &subs).len(),
+            1
+        );
+        // Pool sets contribute no per-rule selectors.
+        let effective = effective_route_rules(&[set.clone()], &[]);
+        assert!(effective.is_empty());
+        assert!(build_smart_rule_selectors(&effective, &nodes, &tags, &subs).is_empty());
+
+        // A deliberately mixed set keeps the non-pool rule on its own route.
+        let mut mixed = subscription_set("混合订阅", &["a.com", "b.com"]);
+        mixed.rules[0].target = RuleTarget::Direct;
+        // The mixed set is another set — its pool group carries its own id.
+        let mixed_group = mixed.smart_set_outbound_tag();
+        let (_, routes, _) =
+            build_grouped_rule_sets(&[mixed], &nodes, &tags, &Default::default(), &subs);
+        let outs: Vec<&str> = routes
+            .iter()
+            .map(|r| r["outbound"].as_str().unwrap())
+            .collect();
+        assert_eq!(outs.len(), 2);
+        assert!(outs.contains(&"direct"));
+        assert!(outs.contains(&mixed_group.as_str()));
+    }
+
+    #[test]
+    fn per_rule_subscription_pool_in_mixed_set_gets_its_own_selector() {
+        let (nodes, tags, subs) = subscription_fixture();
+        let mut a = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        a.subscription_id = Some("sub-a".into());
+        a.id = Rule::compute_id(
+            RuleType::DomainSuffix,
+            "tv.com",
+            RuleTarget::Subscription,
+            None,
+            &[],
+            &[],
+            None,
+            Some("sub-a"),
+        );
+        let mut b = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            20,
+        );
+        b.subscription_id = Some("sub-b".into());
+        b.id = Rule::compute_id(
+            RuleType::DomainSuffix,
+            "tv.com",
+            RuleTarget::Subscription,
+            None,
+            &[],
+            &[],
+            None,
+            Some("sub-b"),
+        );
+        // Same payload, different subscription → distinct rule ids, hence
+        // distinct pool groups.
+        assert_ne!(a.id, b.id);
+
+        let mut set = RuleSet::new_user("混合", vec![a.clone(), b.clone()]);
+        set.strategy = RuleSetStrategy::Smart;
+        let effective = effective_route_rules(&[set.clone()], &[]);
+        let selectors = build_smart_rule_selectors(&effective, &nodes, &tags, &subs);
+        assert_eq!(selectors.len(), 2);
+        assert_eq!(selectors[0]["tag"], json!(a.smart_outbound_tag()));
+        assert_eq!(
+            selectors[0]["outbounds"],
+            json!([tags[1].clone(), tags[0].clone()])
+        );
+        assert_eq!(selectors[1]["tag"], json!(b.smart_outbound_tag()));
+        assert_eq!(selectors[1]["outbounds"], json!([tags[2].clone()]));
+
+        // Each rule routes through its own pool group.
+        let (_, routes, _) =
+            build_grouped_rule_sets(&[set], &nodes, &tags, &Default::default(), &subs);
+        let outs: Vec<String> = routes
+            .iter()
+            .map(|r| r["outbound"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(outs.len(), 2);
+        assert!(outs.contains(&a.smart_outbound_tag()));
+        assert!(outs.contains(&b.smart_outbound_tag()));
+
+        // Subscription deleted → empty pool → main proxy group, no selector.
+        let none = NodeSubscriptions::new();
+        assert_eq!(
+            resolve_rule_outbound(&a, &nodes, &tags, &Default::default(), &none),
+            "proxy"
+        );
+        assert!(build_smart_rule_selectors(&effective, &nodes, &tags, &none).is_empty());
+    }
+
+    #[test]
+    fn plain_set_strategy_drops_subscription_pins() {
+        let set = subscription_set("普通", &["x.com"]);
+        let mut plain = set;
+        plain.strategy = RuleSetStrategy::Proxy;
+        let effective = effective_route_rules(&[plain], &[]);
+        assert_eq!(effective[0].target, RuleTarget::Proxy);
+        assert_eq!(effective[0].subscription_id, None);
+        assert_eq!(effective[0].subscription_name, None);
+
+        // Clamping a pool-set rule into another pool kind drops the
+        // subscription ref rather than letting it resurface later.
+        let mut other = subscription_set("过滤", &["x.com"]);
+        other.strategy = RuleSetStrategy::Filter;
+        other.smart_include = vec!["HK".into()];
+        let mut rule = other.rules[0].clone();
+        rule.target = RuleTarget::Node;
+        clamp_rule_pin_to_set(&other, &mut rule);
+        assert_eq!(rule.target, RuleTarget::Smart);
+        assert_eq!(rule.subscription_id, None);
+        assert_eq!(rule.subscription_name, None);
+    }
+
+    #[test]
+    fn subscription_pool_config_is_emitted_end_to_end() {
+        let (nodes, tags, subs) = subscription_fixture();
+        let mut set = subscription_set("流媒体", &["netflix.com"]);
+        set.subscription_id = Some("sub-b".into());
+        set.rules[0].subscription_id = Some("sub-b".into());
+        let mut opts = base_build_options();
+        opts.rule_sets = vec![set.clone()];
+        opts.node_subscriptions = subs;
+
+        let built = build_singbox_config(&nodes, &opts).expect("build");
+        let group = set.smart_set_outbound_tag();
+        let outbounds = built.value["outbounds"].as_array().unwrap();
+        let selector = outbounds
+            .iter()
+            .find(|o| o["tag"] == json!(group))
+            .expect("subscription pool selector");
+        assert_eq!(selector["type"], "selector");
+        assert_eq!(selector["outbounds"], json!([tags[2].clone()]));
+        assert_eq!(selector["default"], tags[2]);
+        // Exactly one pool group — no per-rule selectors for a pool set.
+        let pool_groups = outbounds
+            .iter()
+            .filter(|o| {
+                o["tag"]
+                    .as_str()
+                    .is_some_and(|tag| tag.starts_with("smart-"))
+            })
+            .count();
+        assert_eq!(pool_groups, 1);
+        // The set's route rule points at it.
+        assert!(built.value["route"].to_string().contains(&group));
+        // Every node stays in the main group: the pool narrows one rule
+        // set's egress, it does not remove nodes from the config.
+        let main = outbounds
+            .iter()
+            .find(|o| o["tag"] == "proxy")
+            .expect("main group");
+        assert_eq!(main["outbounds"].as_array().unwrap().len(), 4);
     }
 
     #[test]
@@ -3190,7 +3902,7 @@ mod tests {
         set.strategy = RuleSetStrategy::Smart;
 
         let (definitions, routes, dns) =
-            build_grouped_rule_sets(&[set], &[], &[], &Default::default());
+            build_grouped_rule_sets(&[set], &[], &[], &Default::default(), &Default::default());
         // Single outbound group: the parent definition itself carries the
         // route (classic shape) — no child rule-set needed.
         assert_eq!(definitions.len(), 1);
@@ -3207,6 +3919,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3295,8 +4008,13 @@ mod tests {
 
         // The predicate must agree with what the builder actually registers.
         for set in [&empty, &disabled_only, &contributing] {
-            let (definitions, routes, dns) =
-                build_grouped_rule_sets(&[set.clone()], &[], &[], &Default::default());
+            let (definitions, routes, dns) = build_grouped_rule_sets(
+                &[set.clone()],
+                &[],
+                &[],
+                &Default::default(),
+                &Default::default(),
+            );
             let registered = !definitions.is_empty() && !routes.is_empty() && !dns.is_empty();
             assert_eq!(
                 registered,
@@ -3313,6 +4031,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3375,6 +4094,7 @@ mod tests {
     fn allow_lan_switches_main_mixed_listen_host() {
         let nodes = vec![sample_ss()];
         let base = || BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -3413,6 +4133,7 @@ mod tests {
         let lan = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 allow_lan: true,
                 ..base()
             },
@@ -3430,6 +4151,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3499,6 +4221,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3545,6 +4268,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3596,6 +4320,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3666,6 +4391,7 @@ mod tests {
     fn tun_ipv6_flag_adds_the_v6_tun_address() {
         let nodes = vec![sample_ss()];
         let base = |ipv6: bool| BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -3717,6 +4443,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3758,6 +4485,7 @@ mod tests {
     fn block_quic_injects_a_protocol_reject_rule_after_sniff() {
         let nodes = vec![sample_ss()];
         let base = |block_quic: bool| BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -3829,6 +4557,7 @@ mod tests {
         );
         set.strategy = RuleSetStrategy::Direct;
         let base = |bypass_lan: bool| BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -3948,6 +4677,7 @@ mod tests {
         let err = build_singbox_config(
             &[],
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -3987,6 +4717,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4027,6 +4758,7 @@ mod tests {
             let built = build_singbox_config(
                 &nodes,
                 &BuildOptions {
+                    node_subscriptions: std::collections::HashMap::new(),
                     mixed_port: 2080,
                     allow_lan: false,
                     api_port: 19090,
@@ -4068,6 +4800,7 @@ mod tests {
         let built = build_singbox_config(
             &nodes,
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4125,6 +4858,7 @@ mod tests {
         let built = build_singbox_config(
             &[node],
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4178,6 +4912,7 @@ mod tests {
         let built = build_singbox_config(
             &[node],
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4235,6 +4970,7 @@ mod tests {
         let built = build_singbox_config(
             &[hk, sg.clone()],
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4318,7 +5054,13 @@ mod tests {
             Rule::new(RuleType::Domain, "中文.com".into(), RuleTarget::Proxy, 0),
             Rule::new(RuleType::DomainKeyword, "中文".into(), RuleTarget::Proxy, 1),
         ];
-        let out = build_route_rules(&rules, &[], &["direct".into()], &Default::default());
+        let out = build_route_rules(
+            &rules,
+            &[],
+            &["direct".into()],
+            &Default::default(),
+            &Default::default(),
+        );
         assert_eq!(out[0]["domain"], json!(["xn--fiq228c.com"]));
         assert_eq!(out[1]["domain_keyword"], json!(["中文"]));
     }
@@ -4405,6 +5147,7 @@ mod tests {
         // LAN.
         use crate::domain::{ChainHop, ProxyChain};
         let opts = |chains: Vec<ProxyChain>| BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -4851,7 +5594,13 @@ mod tests {
         let (_, entry_tags) = build_chain_outbounds(&[chain.clone()], &[], &nodes, &tags);
         let mut rule = Rule::new(RuleType::Domain, "example.com".into(), RuleTarget::Chain, 0);
         rule.chain_id = Some(chain.id.clone());
-        let resolved = resolve_rule_outbound(&rule, &nodes, &tags, &entry_tags);
+        let resolved = resolve_rule_outbound(
+            &rule,
+            &nodes,
+            &tags,
+            &entry_tags,
+            &std::collections::HashMap::new(),
+        );
         assert_eq!(resolved, entry_tags[&chain.id]);
     }
 
@@ -4863,8 +5612,13 @@ mod tests {
         let tags: Vec<String> = nodes.iter().map(outbound_tag).collect();
         let mut rule = Rule::new(RuleType::Domain, "example.com".into(), RuleTarget::Chain, 0);
         rule.chain_id = Some("chain-does-not-exist".into());
-        let resolved =
-            resolve_rule_outbound(&rule, &nodes, &tags, &std::collections::HashMap::new());
+        let resolved = resolve_rule_outbound(
+            &rule,
+            &nodes,
+            &tags,
+            &Default::default(),
+            &std::collections::HashMap::new(),
+        );
         assert_eq!(resolved, "proxy");
     }
 
@@ -4872,6 +5626,7 @@ mod tests {
 
     fn sidecar_opts(plan: Option<SidecarPlan>) -> BuildOptions {
         BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -5211,6 +5966,7 @@ mod tests {
     }
     fn base_build_options() -> BuildOptions {
         BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -5310,6 +6066,7 @@ mod tests {
             reality_short_id: None,
         });
         let opts = BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             tls_fragment_singbox: true,
             ..base_build_options()
         };
@@ -5328,6 +6085,75 @@ mod tests {
             output.status.success(),
             "sing-box check failed:
 {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live validation against a real sing-box binary (`check -c`): both
+    /// subscription-pool shapes — a whole-set pool and a per-rule pool inside
+    /// a Mixed set — must emit selectors and route references the actual core
+    /// accepts. Ignored by default — requires the dev-tree bundled binary:
+    /// `cargo test --lib config::builder::tests::live_subscription_pool_config_validates -- --ignored`
+    #[test]
+    #[ignore = "needs the bundled dev sing-box binary"]
+    fn live_subscription_pool_config_validates() {
+        let bin = crate::core::find_bundled_core(None, crate::core::CoreKind::SingBox)
+            .expect("bundled sing-box binary — run the fetch-bundled-core script");
+        let (mut nodes, _, subs) = subscription_fixture();
+        for node in nodes.iter_mut() {
+            node.server = "127.0.0.1".into();
+        }
+        let mut per_rule = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        per_rule.subscription_id = Some("sub-b".into());
+        per_rule.id = Rule::compute_id(
+            RuleType::DomainSuffix,
+            "tv.com",
+            RuleTarget::Subscription,
+            None,
+            &[],
+            &[],
+            None,
+            Some("sub-b"),
+        );
+        let mut mixed = RuleSet::new_user("混合", vec![per_rule.clone()]);
+        mixed.strategy = RuleSetStrategy::Smart;
+        // The whole-set pool is keyword-narrowed (compound subscription +
+        // whitelist).
+        let mut set = subscription_set("机场 A", &["a.com", "b.com"]);
+        set.smart_include = keywords(&["A-"]);
+        let whole_set_group = set.smart_set_outbound_tag();
+        let opts = BuildOptions {
+            node_subscriptions: subs,
+            rule_sets: vec![set, mixed],
+            ..base_build_options()
+        };
+        let built = build_singbox_config(&nodes, &opts).expect("build");
+        let outbounds: Vec<&str> = outbounds_of(&built)
+            .iter()
+            .filter_map(|o| o["tag"].as_str())
+            .collect();
+        assert!(outbounds.contains(&whole_set_group.as_str()));
+        assert!(outbounds.contains(&per_rule.smart_outbound_tag().as_str()));
+
+        let dir =
+            std::env::temp_dir().join(format!("satelite-subpool-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("active.json");
+        std::fs::write(&path, built.value.to_string()).unwrap();
+        let output = std::process::Command::new(&bin)
+            .args(["check", "-c"])
+            .arg(&path)
+            .output()
+            .expect("spawn sing-box");
+        assert!(
+            output.status.success(),
+            "sing-box check failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -5474,6 +6300,7 @@ mod tests {
         let built = build_singbox_config(
             &[entry, exit],
             &BuildOptions {
+                node_subscriptions: std::collections::HashMap::new(),
                 chains: vec![chain],
                 ..base_build_options()
             },
@@ -5620,6 +6447,7 @@ mod tests {
             let built = build_singbox_config(
                 &[node.clone()],
                 &BuildOptions {
+                    node_subscriptions: std::collections::HashMap::new(),
                     tun_enabled: tun,
                     ..base_build_options()
                 },
@@ -5688,6 +6516,7 @@ mod tests {
             ServerDns::new(vec!["https://doh.edge.example:8443/dns-query".into()], None);
         let port = 30000 + (std::process::id() % 10000) as u16;
         let opts = BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: port,
             api_port: port + 1,
             ..base_build_options()

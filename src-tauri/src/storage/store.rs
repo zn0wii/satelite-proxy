@@ -299,6 +299,8 @@ impl AppStore {
                     smart_exclude: Vec::new(),
                     chain_id: None,
                     chain_name: None,
+                    subscription_id: None,
+                    subscription_name: None,
                     dns_strategy: RuleSetDnsStrategy::Remote,
                     remote: None,
                     dns_rules: Vec::new(),
@@ -392,7 +394,10 @@ impl AppStore {
                         RuleTarget::Block => "block",
                         // Chain didn't exist when this v2 data was written;
                         // grouped with Node/Smart for the same reason those are.
-                        RuleTarget::Node | RuleTarget::Smart | RuleTarget::Chain => "smart",
+                        RuleTarget::Node
+                        | RuleTarget::Smart
+                        | RuleTarget::Chain
+                        | RuleTarget::Subscription => "smart",
                     };
                     if let Some((_, rules)) = buckets.iter_mut().find(|(bucket, _)| *bucket == key)
                     {
@@ -482,6 +487,8 @@ impl AppStore {
                         smart_exclude: Vec::new(),
                         chain_id: None,
                         chain_name: None,
+                        subscription_id: None,
+                        subscription_name: None,
                         dns_strategy: match key {
                             "direct" => RuleSetDnsStrategy::Local,
                             "smart" => RuleSetDnsStrategy::Domestic,
@@ -524,6 +531,7 @@ impl AppStore {
                         | RuleSetStrategy::Node
                         | RuleSetStrategy::Filter
                         | RuleSetStrategy::Chain
+                        | RuleSetStrategy::Subscription
                         | RuleSetStrategy::Smart => RuleSetDnsStrategy::Remote,
                     });
 
@@ -554,6 +562,8 @@ impl AppStore {
                         smart_exclude: Vec::new(),
                         chain_id: None,
                         chain_name: None,
+                        subscription_id: None,
+                        subscription_name: None,
                     });
                     next_ord += 10;
                 }
@@ -985,6 +995,24 @@ impl AppStore {
         ids
     }
 
+    /// Node id → owning subscription id, over the same node set as
+    /// [`Self::enabled_nodes`]. The config generators only receive bare
+    /// `ProxyNode`s (no subscription on them), so subscription-scoped rule
+    /// pools (`RuleTarget::Subscription`) get their membership from this map.
+    pub fn enabled_node_subscriptions(&self) -> std::collections::HashMap<String, String> {
+        let enabled: std::collections::HashSet<_> = self
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled && s.source.contributes_nodes())
+            .map(|s| s.id.as_str())
+            .collect();
+        self.nodes
+            .iter()
+            .filter(|n| enabled.contains(n.subscription_id.as_str()))
+            .map(|n| (n.node.id.clone(), n.subscription_id.clone()))
+            .collect()
+    }
+
     /// Exclusive (default): only one subscription enabled.
     /// Mix: multiple can be enabled.
     pub fn ensure_subscription_enable_policy(&mut self) {
@@ -1365,6 +1393,8 @@ impl AppStore {
                 smart_exclude: s.smart_exclude.clone(),
                 chain_id: s.chain_id.clone(),
                 chain_name: s.chain_name.clone(),
+                subscription_id: s.subscription_id.clone(),
+                subscription_name: s.subscription_name.clone(),
                 dns_strategy: s.dns_strategy,
                 resettable: is_builtin_remote_id(&s.id),
                 remote: s.remote.clone(),
@@ -1424,7 +1454,10 @@ impl AppStore {
 
     /// Validate + normalize whole-set route parameters: a node pin for
     /// `node` targets (must exist), normalized keyword filters for `smart`
-    /// targets (no include/exclude overlap). Returns (pin, include, exclude).
+    /// targets (no include/exclude overlap), a chain ref for `chain`, and a
+    /// subscription ref for `subscription`. Returns (pin, include, exclude,
+    /// explicit ids, chain pin, subscription pin).
+    #[allow(clippy::too_many_arguments)]
     fn resolve_set_route_params(
         &self,
         target: crate::domain::RuleTarget,
@@ -1433,11 +1466,13 @@ impl AppStore {
         smart_include: Vec<String>,
         smart_exclude: Vec<String>,
         chain_id: Option<String>,
+        subscription_id: Option<String>,
     ) -> AppResult<(
         Option<(String, String)>,
         Vec<String>,
         Vec<String>,
         Vec<String>,
+        Option<(String, String)>,
         Option<(String, String)>,
     )> {
         use crate::domain::{keyword_list_overlap, Rule, RuleTarget};
@@ -1502,13 +1537,47 @@ impl AppStore {
         } else {
             None
         };
-        Ok((pin, include, exclude, explicit_ids, chain_pin))
+        // A subscription pool needs a profile that actually carries nodes.
+        // Whether it is *enabled* (part of the generated config) is left to
+        // the user: a disabled subscription simply yields an empty pool,
+        // which the generators route through the main proxy group — same as
+        // a node pin whose subscription is disabled.
+        let subscription_pin = if target == RuleTarget::Subscription {
+            let sid = subscription_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| crate::error::AppError::Config("请选择订阅".into()))?;
+            let sub = self
+                .subscriptions
+                .iter()
+                .find(|sub| sub.id == sid)
+                .ok_or_else(|| {
+                    crate::error::AppError::Config("指定的订阅不存在，请重新选择".into())
+                })?;
+            if !sub.source.contributes_nodes() {
+                return Err(crate::error::AppError::Config(
+                    "自定义配置没有节点，不能作为订阅池".into(),
+                ));
+            }
+            Some((sid.to_string(), sub.name.clone()))
+        } else {
+            None
+        };
+        Ok((
+            pin,
+            include,
+            exclude,
+            explicit_ids,
+            chain_pin,
+            subscription_pin,
+        ))
     }
 
     /// Apply one whole-set route target + parameters: strategy flip, set-level
-    /// pin/keyword fields, and the recommended DNS pairing. Shared by the
-    /// batch path and both create paths. `node` → Node, `smart` → Filter,
-    /// `chain` → Chain.
+    /// pin/keyword/subscription fields, and the recommended DNS pairing.
+    /// Shared by the batch path and both create paths. `node` → Node,
+    /// `smart` → Filter, `chain` → Chain, `subscription` → Subscription.
     #[allow(clippy::too_many_arguments)]
     fn apply_set_route(
         set: &mut RuleSet,
@@ -1518,6 +1587,7 @@ impl AppStore {
         exclude: &[String],
         explicit_ids: &[String],
         chain_pin: &Option<(String, String)>,
+        subscription_pin: &Option<(String, String)>,
     ) {
         use crate::domain::{RuleSetStrategy, RuleTarget};
         set.strategy = RuleSetStrategy::from_target(target);
@@ -1529,18 +1599,23 @@ impl AppStore {
         } else {
             Vec::new()
         };
-        set.smart_include = if target == RuleTarget::Smart {
+        // Keyword filters are the pool itself for `smart`, an optional
+        // narrowing for `subscription`, and meaningless for the rest.
+        let keywords_take_part = matches!(target, RuleTarget::Smart | RuleTarget::Subscription);
+        set.smart_include = if keywords_take_part {
             include.to_vec()
         } else {
             Vec::new()
         };
-        set.smart_exclude = if target == RuleTarget::Smart {
+        set.smart_exclude = if keywords_take_part {
             exclude.to_vec()
         } else {
             Vec::new()
         };
         set.chain_id = chain_pin.as_ref().map(|(id, _)| id.clone());
         set.chain_name = chain_pin.as_ref().map(|(_, name)| name.clone());
+        set.subscription_id = subscription_pin.as_ref().map(|(id, _)| id.clone());
+        set.subscription_name = subscription_pin.as_ref().map(|(_, name)| name.clone());
         if let Some(dns) = set.strategy.recommended_dns_strategy() {
             set.dns_strategy = dns;
         }
@@ -1548,9 +1623,11 @@ impl AppStore {
 
     /// Apply one target to EVERY rule of a set (batch set-routes). Works for
     /// local sets (rewrites each rule) and remote sets (whole-set target —
-    /// node pins and keyword filters live on the set level there).
-    /// proxy/direct/block collapse to a plain strategy; node/smart become the
-    /// whole-set Node/Filter strategies. Returns (set, needs_core_restart).
+    /// node pins, keyword filters and the subscription ref live on the set
+    /// level there). proxy/direct/block collapse to a plain strategy;
+    /// node/smart/subscription become the whole-set Node/Filter/Subscription
+    /// strategies (keywords narrow a subscription pool when given). Returns
+    /// (set, needs_core_restart).
     #[allow(clippy::too_many_arguments)]
     pub fn batch_set_rule_targets(
         &mut self,
@@ -1561,16 +1638,19 @@ impl AppStore {
         smart_include: Vec<String>,
         smart_exclude: Vec<String>,
         chain_id: Option<String>,
+        subscription_id: Option<String>,
     ) -> AppResult<(RuleSet, bool)> {
         use crate::domain::RuleTarget;
-        let (pin, include, exclude, explicit_ids, chain_pin) = self.resolve_set_route_params(
-            target,
-            node_id,
-            node_ids,
-            smart_include,
-            smart_exclude,
-            chain_id,
-        )?;
+        let (pin, include, exclude, explicit_ids, chain_pin, subscription_pin) = self
+            .resolve_set_route_params(
+                target,
+                node_id,
+                node_ids,
+                smart_include,
+                smart_exclude,
+                chain_id,
+                subscription_id,
+            )?;
         let set = self
             .rule_sets
             .iter_mut()
@@ -1584,26 +1664,30 @@ impl AppStore {
             &exclude,
             &explicit_ids,
             &chain_pin,
+            &subscription_pin,
         );
         if let Some(remote) = set.remote.as_mut() {
             remote.target = target;
         }
+        let keywords_take_part = matches!(target, RuleTarget::Smart | RuleTarget::Subscription);
         for rule in &mut set.rules {
             rule.target = target;
             rule.node_id = pin.as_ref().map(|(id, _)| id.clone());
             rule.node_name = pin.as_ref().map(|(_, name)| name.clone());
-            rule.smart_include = if target == RuleTarget::Smart {
+            rule.smart_include = if keywords_take_part {
                 include.clone()
             } else {
                 Vec::new()
             };
-            rule.smart_exclude = if target == RuleTarget::Smart {
+            rule.smart_exclude = if keywords_take_part {
                 exclude.clone()
             } else {
                 Vec::new()
             };
             rule.chain_id = chain_pin.as_ref().map(|(id, _)| id.clone());
             rule.chain_name = chain_pin.as_ref().map(|(_, name)| name.clone());
+            rule.subscription_id = subscription_pin.as_ref().map(|(id, _)| id.clone());
+            rule.subscription_name = subscription_pin.as_ref().map(|(_, name)| name.clone());
         }
         let needs_restart = !crate::config::rule_set_is_empty_for_config(set);
         Ok((set.clone(), needs_restart))
@@ -1612,7 +1696,8 @@ impl AppStore {
     /// Create a local user set with an initial whole-set route (the new-set
     /// dialog's 路由 choice, mirroring the remote flow). DNS strategy follows
     /// the recommended pairing via the same helper the flip path uses.
-    /// `node`/`smart`/`chain` targets carry the set-level pin / keyword filters / chain ref.
+    /// `node`/`smart`/`chain`/`subscription` targets carry the set-level
+    /// pin / keyword filters / chain ref / subscription ref.
     #[allow(clippy::too_many_arguments)]
     pub fn create_local_rule_set(
         &mut self,
@@ -1623,15 +1708,18 @@ impl AppStore {
         smart_include: Vec<String>,
         smart_exclude: Vec<String>,
         chain_id: Option<String>,
+        subscription_id: Option<String>,
     ) -> AppResult<RuleSet> {
-        let (pin, include, exclude, explicit_ids, chain_pin) = self.resolve_set_route_params(
-            target,
-            node_id,
-            node_ids,
-            smart_include,
-            smart_exclude,
-            chain_id,
-        )?;
+        let (pin, include, exclude, explicit_ids, chain_pin, subscription_pin) = self
+            .resolve_set_route_params(
+                target,
+                node_id,
+                node_ids,
+                smart_include,
+                smart_exclude,
+                chain_id,
+                subscription_id,
+            )?;
         let mut set = RuleSet::new_user(name, vec![]);
         Self::apply_set_route(
             &mut set,
@@ -1641,6 +1729,7 @@ impl AppStore {
             &exclude,
             &explicit_ids,
             &chain_pin,
+            &subscription_pin,
         );
         // New sets start disabled — enable once they hold effective rules.
         set.enabled = false;
@@ -1660,15 +1749,18 @@ impl AppStore {
         smart_include: Vec<String>,
         smart_exclude: Vec<String>,
         chain_id: Option<String>,
+        subscription_id: Option<String>,
     ) -> AppResult<RuleSet> {
-        let (pin, include, exclude, explicit_ids, chain_pin) = self.resolve_set_route_params(
-            target,
-            node_id,
-            node_ids,
-            smart_include,
-            smart_exclude,
-            chain_id,
-        )?;
+        let (pin, include, exclude, explicit_ids, chain_pin, subscription_pin) = self
+            .resolve_set_route_params(
+                target,
+                node_id,
+                node_ids,
+                smart_include,
+                smart_exclude,
+                chain_id,
+                subscription_id,
+            )?;
         let mut set = RuleSet::new_remote(name, url, target);
         if let Some(remote) = set.remote.as_mut() {
             remote.update_interval = update_interval.to_string();
@@ -1681,6 +1773,7 @@ impl AppStore {
             &exclude,
             &explicit_ids,
             &chain_pin,
+            &subscription_pin,
         );
         // New sets start disabled — enable after the first successful
         // download produces a cached rule file.
@@ -2520,6 +2613,7 @@ mod tests {
                 vec![],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
         // Batch node → whole-set Node strategy + set-level pin; every local
@@ -2543,6 +2637,7 @@ mod tests {
                 vec!["东京".into(), "东京 ".into()],
                 vec!["香港".into()],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(updated.strategy, RuleSetStrategy::Filter);
@@ -2565,13 +2660,23 @@ mod tests {
                 vec!["东京".into()],
                 vec!["东京".into()],
                 None,
+                None,
             )
             .is_err());
 
         // Batch to direct collapses back to a plain uniform strategy and
         // clears the set-level pin / filters.
         let (updated, _) = store
-            .batch_set_rule_targets(&id, RuleTarget::Direct, None, vec![], vec![], vec![], None)
+            .batch_set_rule_targets(
+                &id,
+                RuleTarget::Direct,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(updated.strategy, RuleSetStrategy::Direct);
         assert!(updated.node_id.is_none());
@@ -2641,6 +2746,7 @@ mod tests {
                 vec![],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(updated.strategy, RuleSetStrategy::Node);
@@ -2662,6 +2768,7 @@ mod tests {
                 vec![],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
         assert!(!updated.is_node_pool());
@@ -2677,6 +2784,7 @@ mod tests {
                 vec!["node-1".into(), "missing".into()],
                 vec![],
                 vec![],
+                None,
                 None,
             )
             .is_err());
@@ -2697,6 +2805,7 @@ mod tests {
                 vec![],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
 
@@ -2708,6 +2817,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                None,
                 None,
             )
             .unwrap();
@@ -2754,6 +2864,7 @@ mod tests {
                 vec![],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(updated.strategy, RuleSetStrategy::Node);
@@ -2772,6 +2883,7 @@ mod tests {
                 vec!["东京".into()],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(updated.strategy, RuleSetStrategy::Filter);
@@ -2780,6 +2892,391 @@ mod tests {
             updated.remote.expect("remote config").target,
             RuleTarget::Smart
         );
+    }
+
+    #[test]
+    fn batch_set_rule_targets_subscription_builds_whole_set_pool() {
+        use crate::domain::{RuleSetStrategy, RuleTarget};
+        let mut store = AppStore::default();
+        let sub_a = sample_url_sub("a");
+        let sub_a_id = sub_a.id.clone();
+        store.subscriptions.push(sub_a);
+        store.subscriptions.push(sample_url_sub("b"));
+        store.nodes.push(stored_node(&sub_a_id, "node-a"));
+        let set = RuleSet::new_user(
+            "订阅池集",
+            vec![
+                Rule::new(RuleType::DomainSuffix, "a.com".into(), RuleTarget::Proxy, 1),
+                Rule::new(
+                    RuleType::DomainSuffix,
+                    "b.com".into(),
+                    RuleTarget::Direct,
+                    2,
+                ),
+            ],
+        );
+        store.rule_sets = vec![set];
+        let id = store.rule_sets[0].id.clone();
+
+        let (updated, _) = store
+            .batch_set_rule_targets(
+                &id,
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                Some(sub_a_id.clone()),
+            )
+            .unwrap();
+        assert_eq!(updated.strategy, RuleSetStrategy::Subscription);
+        assert!(updated.is_pool());
+        assert_eq!(updated.subscription_id.as_deref(), Some(sub_a_id.as_str()));
+        assert_eq!(updated.subscription_name.as_deref(), Some("a"));
+        // DNS pairing follows the route like every proxied strategy.
+        assert_eq!(updated.dns_strategy, RuleSetDnsStrategy::Remote);
+        // Every rule follows the set-level pool and carries the ref for
+        // per-row display; no other whole-set parameter lingers.
+        assert!(updated.node_id.is_none());
+        assert!(updated.smart_include.is_empty());
+        assert!(updated.rules.iter().all(|r| {
+            r.target == RuleTarget::Subscription
+                && r.subscription_id.as_deref() == Some(sub_a_id.as_str())
+                && r.subscription_name.as_deref() == Some("a")
+                && r.node_id.is_none()
+        }));
+
+        // Flipping to a plain strategy drops the subscription ref everywhere.
+        let (updated, _) = store
+            .batch_set_rule_targets(
+                &id,
+                RuleTarget::Proxy,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.strategy, RuleSetStrategy::Proxy);
+        assert!(updated.subscription_id.is_none());
+        assert!(updated.subscription_name.is_none());
+        assert!(updated.rules.iter().all(|r| {
+            r.target == RuleTarget::Proxy
+                && r.subscription_id.is_none()
+                && r.subscription_name.is_none()
+        }));
+    }
+
+    #[test]
+    fn batch_set_rule_targets_keeps_the_keyword_narrowing_of_a_subscription_pool() {
+        use crate::domain::{RuleSetStrategy, RuleTarget};
+        let mut store = AppStore::default();
+        let sub_a = sample_url_sub("a");
+        let sub_a_id = sub_a.id.clone();
+        store.subscriptions.push(sub_a);
+        store.rule_sets = vec![RuleSet::new_user(
+            "订阅 + 白名单",
+            vec![Rule::new(
+                RuleType::DomainSuffix,
+                "a.com".into(),
+                RuleTarget::Proxy,
+                1,
+            )],
+        )];
+        let id = store.rule_sets[0].id.clone();
+
+        let (updated, _) = store
+            .batch_set_rule_targets(
+                &id,
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec!["HK".into(), " hk ".into()],
+                vec!["过期".into()],
+                None,
+                Some(sub_a_id.clone()),
+            )
+            .unwrap();
+        // The compound route keeps both halves — the subscription ref and
+        // the normalized keyword narrowing — on the set and on every rule.
+        assert_eq!(updated.strategy, RuleSetStrategy::Subscription);
+        assert!(updated.is_pool());
+        assert_eq!(updated.subscription_id.as_deref(), Some(sub_a_id.as_str()));
+        assert_eq!(updated.smart_include, vec!["HK".to_string()]);
+        assert_eq!(updated.smart_exclude, vec!["过期".to_string()]);
+        assert!(updated.rules.iter().all(|r| {
+            r.target == RuleTarget::Subscription
+                && r.subscription_id.as_deref() == Some(sub_a_id.as_str())
+                && r.smart_include == vec!["HK".to_string()]
+                && r.smart_exclude == vec!["过期".to_string()]
+        }));
+
+        // Overlapping keywords are rejected exactly like a keyword pool's.
+        assert!(store
+            .batch_set_rule_targets(
+                &id,
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec!["HK".into()],
+                vec!["hk".into()],
+                None,
+                Some(sub_a_id.clone()),
+            )
+            .is_err());
+
+        // Re-applying the route without keywords (a caller that only switches
+        // the subscription) drops the narrowing: the parameters are explicit.
+        let (updated, _) = store
+            .batch_set_rule_targets(
+                &id,
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                Some(sub_a_id.clone()),
+            )
+            .unwrap();
+        assert!(updated.smart_include.is_empty());
+        assert!(updated.smart_exclude.is_empty());
+
+        // Flipping to a plain strategy clears both halves everywhere.
+        let (updated, _) = store
+            .batch_set_rule_targets(
+                &id,
+                RuleTarget::Proxy,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(updated.subscription_id.is_none());
+        assert!(updated.smart_include.is_empty() && updated.smart_exclude.is_empty());
+        assert!(updated.rules.iter().all(|r| {
+            r.subscription_id.is_none() && r.smart_include.is_empty() && r.smart_exclude.is_empty()
+        }));
+    }
+
+    #[test]
+    fn remote_set_routes_whole_set_through_a_subscription_pool() {
+        use crate::domain::{RuleSetStrategy, RuleTarget};
+        let mut store = AppStore::default();
+        let sub_b = sample_url_sub("b");
+        let sub_b_id = sub_b.id.clone();
+        store.subscriptions.push(sub_b);
+        let set = store
+            .create_remote_rule_set(
+                "海外订阅池",
+                "https://example.com/rules.json",
+                RuleTarget::Proxy,
+                "disabled",
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                None,
+            )
+            .unwrap();
+        let (updated, _) = store
+            .batch_set_rule_targets(
+                &set.id,
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                Some(sub_b_id.clone()),
+            )
+            .unwrap();
+        assert_eq!(updated.strategy, RuleSetStrategy::Subscription);
+        assert_eq!(updated.subscription_id.as_deref(), Some(sub_b_id.as_str()));
+        // The remote config's own target mirror follows the strategy.
+        assert_eq!(
+            updated.remote.as_ref().map(|remote| remote.target.clone()),
+            Some(RuleTarget::Subscription)
+        );
+    }
+
+    #[test]
+    fn subscription_route_validates_its_subscription() {
+        use crate::domain::{CustomConfigKind, RuleTarget, SubscriptionSource};
+        let mut store = AppStore::default();
+        let set = RuleSet::new_user("订阅池集", vec![]);
+        store.rule_sets = vec![set];
+        let id = store.rule_sets[0].id.clone();
+        let apply = |store: &mut AppStore, subscription: Option<String>| {
+            store.batch_set_rule_targets(
+                &id,
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                subscription,
+            )
+        };
+
+        // Nothing picked.
+        let error = apply(&mut store, None).unwrap_err().to_string();
+        assert!(error.contains("请选择订阅"), "{error}");
+        // Unknown id.
+        let error = apply(&mut store, Some("no-such-sub".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("指定的订阅不存在"), "{error}");
+        // A custom config carries no nodes and cannot form a pool.
+        let mut custom = sample_url_sub("custom");
+        custom.source = SubscriptionSource::Custom {
+            content: "{}".into(),
+            kind: CustomConfigKind::Singbox,
+        };
+        let custom_id = custom.id.clone();
+        store.subscriptions.push(custom);
+        let error = apply(&mut store, Some(custom_id.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("自定义配置没有节点"), "{error}");
+        // None of the rejected attempts touched the set.
+        assert_eq!(store.rule_sets[0].strategy, RuleSetStrategy::Proxy);
+        assert!(store.rule_sets[0].subscription_id.is_none());
+
+        // A disabled subscription is accepted: enabling it later revives the
+        // pool without touching the rule.
+        let mut off = sample_url_sub("off");
+        off.enabled = false;
+        let off_id = off.id.clone();
+        store.subscriptions.push(off);
+        let (updated, _) = apply(&mut store, Some(off_id.clone())).unwrap();
+        assert_eq!(updated.subscription_id.as_deref(), Some(off_id.as_str()));
+    }
+
+    #[test]
+    fn create_rule_sets_carry_an_initial_subscription_pool() {
+        use crate::domain::{RuleSetStrategy, RuleTarget};
+        let mut store = AppStore::default();
+        store.subscriptions.push(sample_url_sub("a"));
+        let set = store
+            .create_local_rule_set(
+                "本地订阅池",
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                Some("id-a".into()),
+            )
+            .unwrap();
+        assert_eq!(set.strategy, RuleSetStrategy::Subscription);
+        assert_eq!(set.subscription_id.as_deref(), Some("id-a"));
+        assert_eq!(set.subscription_name.as_deref(), Some("a"));
+        assert!(!set.enabled, "new local sets still start disabled");
+
+        let set = store
+            .create_remote_rule_set(
+                "远程订阅池",
+                "https://example.com/rules.json",
+                RuleTarget::Subscription,
+                "disabled",
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                Some("id-a".into()),
+            )
+            .unwrap();
+        assert_eq!(set.strategy, RuleSetStrategy::Subscription);
+        assert_eq!(
+            set.remote.as_ref().map(|remote| remote.target.clone()),
+            Some(RuleTarget::Subscription)
+        );
+
+        // The same validation guards creation.
+        assert!(store
+            .create_local_rule_set(
+                "缺订阅",
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                Some("id-missing".into()),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn subscription_refs_survive_a_save_load_roundtrip() {
+        use crate::domain::{RuleSetStrategy, RuleTarget};
+        let path = test_store_path("subscription-pool-roundtrip");
+        let mut store = AppStore::default();
+        store.subscriptions.push(sample_url_sub("a"));
+        store
+            .create_local_rule_set(
+                "订阅池",
+                RuleTarget::Subscription,
+                None,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                Some("id-a".into()),
+            )
+            .unwrap();
+
+        // Loading a store saved from `default()` runs the legacy migrations,
+        // which insert the bundled remote sets at the front — look the set
+        // up by id rather than by position.
+        let id = store
+            .rule_sets
+            .iter()
+            .find(|set| set.name == "订阅池")
+            .expect("created set")
+            .id
+            .clone();
+        store.save(&path).unwrap();
+        let reloaded = AppStore::load(&path, None).unwrap();
+        let set = reloaded
+            .rule_sets
+            .iter()
+            .find(|set| set.id == id)
+            .expect("subscription pool set survives the roundtrip");
+        assert_eq!(set.strategy, RuleSetStrategy::Subscription);
+        assert_eq!(set.subscription_id.as_deref(), Some("id-a"));
+        assert_eq!(set.subscription_name.as_deref(), Some("a"));
+        assert!(set.is_pool());
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn enabled_node_subscriptions_tracks_enabled_profiles() {
+        let mut store = AppStore::default();
+        store.subscriptions.push(sample_url_sub("a"));
+        let mut off = sample_url_sub("b");
+        off.enabled = false;
+        store.subscriptions.push(off);
+        store.nodes.push(stored_node("id-a", "node-a"));
+        store.nodes.push(stored_node("id-b", "node-b"));
+
+        let subs = store.enabled_node_subscriptions();
+        assert_eq!(subs.get("node-a").map(String::as_str), Some("id-a"));
+        assert!(subs.get("node-b").is_none(), "disabled subscription");
+        // Exactly the membership of the node list the generators receive.
+        assert_eq!(subs.len(), store.enabled_nodes().len());
     }
 
     #[test]
@@ -2794,6 +3291,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                None,
                 None,
             )
             .unwrap();
@@ -2821,6 +3319,7 @@ mod tests {
                 vec!["东京".into()],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(set.strategy, RuleSetStrategy::Filter);
@@ -2843,6 +3342,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                None,
                 None,
             )
             .unwrap();
@@ -2874,6 +3374,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                None,
                 None,
             )
             .unwrap();
@@ -3803,6 +4304,7 @@ mod tests {
                 vec![],
                 vec![],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(store.rule_sets[0].id, local.id);
@@ -3817,6 +4319,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                None,
                 None,
             )
             .unwrap();
@@ -4443,6 +4946,8 @@ mod tests {
             smart_exclude: Vec::new(),
             chain_id: None,
             chain_name: None,
+            subscription_id: None,
+            subscription_name: None,
             dns_strategy: Default::default(),
             remote: None,
             dns_rules: Vec::new(),

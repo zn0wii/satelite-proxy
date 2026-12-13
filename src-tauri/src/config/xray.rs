@@ -16,15 +16,16 @@
 //!   the `metrics` module (`/debug/vars`) configured below.
 
 use crate::config::builder::{
-    effective_route_rules, filter_pool_tags, outbound_tag, resolve_selected_tag,
-    rule_set_is_empty_for_config, smart_pool_tags, BuildOptions, BuiltConfig,
+    effective_route_rules, outbound_tag, resolve_selected_tag, rule_pool_tags,
+    rule_set_is_empty_for_config, set_pool_tags, BuildOptions, BuiltConfig,
 };
 use crate::config::punycode::to_ascii_domain;
 use crate::config::server_dns::{server_hostname, xray_resolver_address};
 use crate::core::kind::CoreKind;
 use crate::domain::{
-    DnsAction, DnsRule, DnsServerSpec, DomainMatcher, OutboundMode, ProtocolConfig, ProxyNode,
-    RuleSet, RuleSetStrategy, RuleTarget, RuleType, Transport, DOMESTIC_DNS_POOL,
+    is_builtin_remote_id, DnsAction, DnsRule, DnsServerSpec, DomainMatcher, OutboundMode,
+    ProtocolConfig, ProxyNode, RuleSet, RuleSetStrategy, RuleTarget, RuleType, Transport,
+    DOMESTIC_DNS_POOL,
 };
 use crate::error::{AppError, AppResult};
 use serde_json::{json, Map, Value};
@@ -131,27 +132,26 @@ pub fn build_xray_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResult<
         selected_tag.clone()
     };
 
-    // Filter-strategy sets and explicit node-pool sets route through a
-    // multi-node pool. Xray has no selector outbound, so each pool becomes a
-    // balancer over the exact tags of its member nodes (leastPing; the shared
-    // observatory probes the node- prefix so members have latency data).
-    // Empty pools fall back to the main target.
+    // Whole-set pools — Filter sets, explicit node-pool sets and
+    // subscription pools — route through a multi-node pool. Xray has no
+    // selector outbound, so each pool becomes a balancer over the exact tags
+    // of its member nodes (leastPing; the shared observatory probes the node-
+    // prefix so members have latency data). Empty pools fall back to the main
+    // target. Local sets and the three builtin remote sets (geodata matchers)
+    // both apply; user-added .srs sets are skipped in `build_routing` and
+    // never reach a route rule.
     let mut filter_balancers = Vec::new();
     let mut filter_balancer_tags: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    for set in opts.rule_sets.iter().filter(|s| {
-        s.enabled
-            && s.remote.is_none()
-            && (s.strategy == RuleSetStrategy::Filter || s.is_node_pool())
+    for set in opts.rule_sets.iter().filter(|set| {
+        set.enabled && (set.remote.is_none() || is_builtin_remote_id(&set.id)) && set.is_pool()
     }) {
-        if rule_set_is_empty_for_config(set) {
+        // Builtin remote sets match through geodata with no downloaded cache;
+        // a local set must hold at least one matchable rule.
+        if set.remote.is_none() && rule_set_is_empty_for_config(set) {
             continue;
         }
-        let pool = if set.is_node_pool() {
-            crate::config::explicit_set_pool_tags(set, &supported, &tags)
-        } else {
-            filter_pool_tags(&set.smart_include, &set.smart_exclude, &supported, &tags)
-        };
+        let pool = set_pool_tags(set, &supported, &tags, &opts.node_subscriptions);
         if pool.is_empty() {
             continue;
         }
@@ -166,18 +166,18 @@ pub fn build_xray_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResult<
 
     let effective_rules = effective_route_rules(&opts.rule_sets, &opts.rules);
 
-    // Per-RULE smart pools (target=Smart with per-rule include/exclude
-    // keywords): sing-box gives each a `smart-<id>` selector; under Xray each
-    // becomes a leastPing balancer over the exact pool tags. Empty pools
-    // route to the main target.
+    // Per-RULE pools (keyword-filtered `Smart` and subscription-scoped
+    // `Subscription` targets): sing-box gives each a `smart-<id>` selector;
+    // under Xray each becomes a leastPing balancer over the exact pool tags.
+    // Empty pools route to the main target.
     let mut smart_balancers = Vec::new();
     let mut smart_balancer_tags: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for rule in effective_rules
         .iter()
-        .filter(|r| r.enabled && r.target == RuleTarget::Smart && !r.payload.trim().is_empty())
+        .filter(|r| r.enabled && r.target.is_pool() && !r.payload.trim().is_empty())
     {
-        let pool = smart_pool_tags(rule, &supported, &tags);
+        let pool = rule_pool_tags(rule, &supported, &tags, &opts.node_subscriptions);
         if pool.is_empty() {
             continue;
         }
@@ -604,11 +604,11 @@ fn rule_to_xray(
     let Rule {
         target, node_id, ..
     } = rule;
-    // Node pins point straight at the node outbound. Smart rules with a
-    // non-empty keyword pool route through their per-rule balancer; empty
-    // pools (and plain Proxy) fall back to the main target.
+    // Node pins point straight at the node outbound. Per-rule pools
+    // (keyword / subscription) with members route through their own
+    // balancer; empty pools (and plain Proxy) fall back to the main target.
     let smart_balancer = match target {
-        RuleTarget::Smart => smart_balancer_tags.get(&rule.id),
+        RuleTarget::Smart | RuleTarget::Subscription => smart_balancer_tags.get(&rule.id),
         _ => None,
     };
     let outbound = match target {
@@ -616,8 +616,10 @@ fn rule_to_xray(
         RuleTarget::Block => "block".to_string(),
         // Xray has no `detour` chain concept — Chain routing is a
         // sing-box-only feature (see config/builder.rs). Degrade to the main
-        // target, same as an empty Smart pool.
-        RuleTarget::Proxy | RuleTarget::Smart | RuleTarget::Chain => main_target.to_string(),
+        // target, same as an empty pool.
+        RuleTarget::Proxy | RuleTarget::Smart | RuleTarget::Chain | RuleTarget::Subscription => {
+            main_target.to_string()
+        }
         RuleTarget::Node => {
             let pinned = node_id
                 .as_deref()
@@ -657,21 +659,33 @@ fn rule_to_xray(
 }
 
 /// Whole-set rule for a builtin remote set expressed via geodata matchers.
-fn builtin_remote_xray_rule(set: &RuleSet, main_target: &str) -> Option<Value> {
+/// A whole-set pool (`filter_balancer_tags`) routes via `balancerTag`.
+fn builtin_remote_xray_rule(
+    set: &RuleSet,
+    main_target: &str,
+    filter_balancer_tags: &std::collections::HashMap<String, String>,
+) -> Option<Value> {
     let matcher = match set.id.as_str() {
         "system-geosite-cn" => json!({ "domain": ["geosite:cn"] }),
         "system-geoip-cn" => json!({ "ip": ["geoip:cn"] }),
         "system-geolocation-not-cn" => json!({ "domain": ["geosite:geolocation-!cn"] }),
         _ => return None,
     };
-    let outbound = match set.strategy {
-        RuleSetStrategy::Direct => "direct",
-        RuleSetStrategy::Block => "block",
-        _ => main_target,
-    };
     let mut obj = matcher.as_object().cloned()?;
     obj.insert("type".into(), json!("field"));
-    obj.insert("outboundTag".into(), json!(outbound));
+    match filter_balancer_tags.get(&set.id) {
+        Some(balancer) => {
+            obj.insert("balancerTag".into(), json!(balancer));
+        }
+        None => {
+            let outbound = match set.strategy {
+                RuleSetStrategy::Direct => "direct",
+                RuleSetStrategy::Block => "block",
+                _ => main_target,
+            };
+            obj.insert("outboundTag".into(), json!(outbound));
+        }
+    }
     Some(Value::Object(obj))
 }
 
@@ -702,7 +716,9 @@ fn build_routing(
             } else {
                 for set in opts.rule_sets.iter().filter(|s| s.enabled) {
                     if set.remote.is_some() {
-                        if let Some(rule) = builtin_remote_xray_rule(set, main_target) {
+                        if let Some(rule) =
+                            builtin_remote_xray_rule(set, main_target, filter_balancer_tags)
+                        {
                             route_rules.push(rule);
                         } else {
                             crate::app_log::warn(
@@ -716,9 +732,9 @@ fn build_routing(
                     } else {
                         // Local set: route per rule (same clamping the sing-box
                         // path applies via effective_route_rules). Whole-set
-                        // Node/Filter pins clamp onto each rule — without
-                        // this, a Node-strategy set would silently route to
-                        // the main target instead of its pinned node.
+                        // Node/Filter/Subscription pins clamp onto each rule —
+                        // without this, a Node-strategy set would silently
+                        // route to the main target instead of its pinned node.
                         let mut rules: Vec<_> = set
                             .rules
                             .iter()
@@ -726,14 +742,13 @@ fn build_routing(
                             .cloned()
                             .collect();
                         rules.sort_by_key(|r| r.ord);
-                        // Filter sets and explicit node-pool sets route the
-                        // whole set through their pool balancer.
-                        let set_balancer =
-                            if set.strategy == RuleSetStrategy::Filter || set.is_node_pool() {
-                                filter_balancer_tags.get(&set.id)
-                            } else {
-                                None
-                            };
+                        // Whole-set pools route the whole set through their
+                        // pool balancer.
+                        let set_balancer = if set.is_pool() {
+                            filter_balancer_tags.get(&set.id)
+                        } else {
+                            None
+                        };
                         for rule in rules {
                             let mut rule = rule;
                             if let Some(target) = set.strategy.route_target() {
@@ -742,6 +757,8 @@ fn build_routing(
                                 rule.node_name = None;
                                 rule.smart_include.clear();
                                 rule.smart_exclude.clear();
+                                rule.subscription_id = None;
+                                rule.subscription_name = None;
                             } else {
                                 crate::config::builder::clamp_rule_pin_to_set(set, &mut rule);
                             }
@@ -873,13 +890,10 @@ fn build_dns(
         }
         for rule in set.rules.iter().filter(|r| r.enabled) {
             // Only rules that actually reach routing carry DNS meaning.
-            // Filter sets and explicit node-pool sets are excluded from
-            // effective_rules upstream (they route via their pool balancer
-            // here) but still classify DNS.
-            if set.strategy != RuleSetStrategy::Filter
-                && !set.is_node_pool()
-                && !effective_ids.contains(rule.id.as_str())
-            {
+            // Whole-set pool sets (keyword / explicit node / subscription)
+            // are excluded from effective_rules upstream (they route via
+            // their pool balancer here) but still classify DNS.
+            if !set.is_pool() && !effective_ids.contains(rule.id.as_str()) {
                 continue;
             }
             let entry = match rule.rule_type {
@@ -1566,6 +1580,7 @@ mod tests {
 
     fn default_opts() -> BuildOptions {
         BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -2354,6 +2369,263 @@ mod tests {
         assert!(built.value.get("observatory").is_none());
     }
 
+    // ---- Subscription pools ------------------------------------------------
+
+    /// Node → subscription map over `(node, subscription)` pairs — what
+    /// `AppStore::enabled_node_subscriptions` hands the generator.
+    fn sub_map(entries: &[(&ProxyNode, &str)]) -> std::collections::HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(node, sub)| (node.id.clone(), sub.to_string()))
+            .collect()
+    }
+
+    /// A whole-set subscription pool over `sub-a`, shaped the way the store
+    /// writes one (`batch_set_rule_targets`).
+    fn subscription_set(name: &str, payload: &str) -> RuleSet {
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            payload.into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        rule.subscription_id = Some("sub-a".into());
+        let mut set = RuleSet::new_user(name, vec![rule]);
+        set.strategy = RuleSetStrategy::Subscription;
+        set.subscription_id = Some("sub-a".into());
+        set
+    }
+
+    /// `vless_node` on a server of its own. The plain fixture hashes the same
+    /// id for every node (same server + credentials), which collapses the
+    /// node → subscription map onto one key and trips the duplicate-id
+    /// rewrite above — the pool under test would be an artefact of both.
+    fn sub_node(name: &str, server: &str) -> ProxyNode {
+        let mut node = vless_node(name, None);
+        node.server = server.into();
+        node.with_computed_id()
+    }
+
+    fn routing_rules(built: &BuiltConfig) -> &Vec<Value> {
+        built.value["routing"]["rules"].as_array().unwrap()
+    }
+
+    fn balancer_of<'a>(built: &'a BuiltConfig, tag: &str) -> &'a Value {
+        built.value["routing"]["balancers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["tag"] == json!(tag))
+            .expect("pool balancer")
+    }
+
+    #[test]
+    fn subscription_set_routes_through_subscription_pool_balancer() {
+        let a = sub_node("A-1", "a.example.com");
+        let b = sub_node("A-2", "b.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let set = subscription_set("sub", "stream.tv");
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set.clone()];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a"), (&c, "sub-b")]);
+        let built = build_xray_config(&[a, b, c], &opts).expect("build");
+
+        // The rule references the pool balancer, not an outbound tag.
+        let stream_rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("stream.tv"))
+            .expect("stream.tv rule");
+        assert!(stream_rule.get("outboundTag").is_none());
+        let balancer_tag = format!("filter-{}", &set.id[..set.id.len().min(12)]);
+        assert_eq!(stream_rule["balancerTag"], json!(balancer_tag));
+
+        // Members = exactly the subscription's nodes.
+        let balancer = balancer_of(&built, &balancer_tag);
+        assert_eq!(
+            balancer["selector"],
+            json!([built.outbound_tags[0], built.outbound_tags[1]])
+        );
+        assert_eq!(balancer["strategy"]["type"], "leastPing");
+        // leastPing needs probes: observatory present even with auto_select off.
+        assert!(built.value["observatory"].is_object());
+    }
+
+    #[test]
+    fn subscription_set_with_empty_pool_falls_back_to_main_target() {
+        // Subscription disabled → absent from the node → subscription map.
+        let a = vless_node("A-1", None);
+        let set = subscription_set("sub", "stream.tv");
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set];
+        let built = build_xray_config(&[a], &opts).expect("build");
+        let text = built.value.to_string();
+        assert!(
+            !text.contains("filter-"),
+            "no pool balancer for an empty pool"
+        );
+        let stream_rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("stream.tv"))
+            .unwrap();
+        assert_eq!(stream_rule["outboundTag"], built.selected_tag);
+        assert!(built.value.get("observatory").is_none());
+    }
+
+    #[test]
+    fn builtin_remote_set_routes_through_its_whole_set_pool_balancer() {
+        use crate::domain::{build_builtin_remote_set, BUILTIN_REMOTE_RULE_SETS};
+        // The bundled remote sets match via geodata, carry no local rules and
+        // need no .srs cache — their whole-set pool still applies.
+        let a = sub_node("A-1", "a.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let mut opts = default_opts();
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&c, "sub-b")]);
+
+        let mut set = build_builtin_remote_set(&BUILTIN_REMOTE_RULE_SETS[0]);
+        set.strategy = RuleSetStrategy::Subscription;
+        set.subscription_id = Some("sub-b".into());
+        let balancer_tag = format!("filter-{}", &set.id[..set.id.len().min(12)]);
+        opts.rule_sets = vec![set.clone()];
+        let built = build_xray_config(&[a.clone(), c.clone()], &opts).expect("build");
+        let rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("geosite:geolocation-!cn"))
+            .expect("builtin remote rule");
+        assert!(rule.get("outboundTag").is_none());
+        assert_eq!(rule["balancerTag"], json!(balancer_tag));
+        assert_eq!(
+            balancer_of(&built, &balancer_tag)["selector"],
+            json!([built.outbound_tags[1]])
+        );
+
+        // Keyword pools on a builtin remote set ride the same path.
+        let mut filter = build_builtin_remote_set(&BUILTIN_REMOTE_RULE_SETS[0]);
+        filter.strategy = RuleSetStrategy::Filter;
+        filter.smart_include = vec!["A-".into()];
+        opts.rule_sets = vec![filter.clone()];
+        let built = build_xray_config(&[a.clone(), c.clone()], &opts).expect("build");
+        let rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("geosite:geolocation-!cn"))
+            .unwrap();
+        assert_eq!(rule["balancerTag"], json!(balancer_tag));
+        assert_eq!(
+            balancer_of(&built, &balancer_tag)["selector"],
+            json!([built.outbound_tags[0]])
+        );
+
+        // Plain strategies are untouched: Direct keeps its outbound tag.
+        let mut direct = build_builtin_remote_set(&BUILTIN_REMOTE_RULE_SETS[0]);
+        direct.strategy = RuleSetStrategy::Direct;
+        opts.rule_sets = vec![direct];
+        let built = build_xray_config(&[a, c], &opts).expect("build");
+        let rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("geosite:geolocation-!cn"))
+            .unwrap();
+        assert_eq!(rule["outboundTag"], "direct");
+    }
+
+    #[test]
+    fn per_rule_subscription_pool_routes_through_balancer() {
+        let a = sub_node("A-1", "a.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        rule.subscription_id = Some("sub-b".into());
+        let mut set = RuleSet::new_user("mixed", vec![rule.clone()]);
+        set.strategy = RuleSetStrategy::Smart;
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&c, "sub-b")]);
+        let built = build_xray_config(&[a, c], &opts).expect("build");
+
+        let tv_rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("tv.com"))
+            .expect("tv.com rule");
+        assert!(tv_rule.get("outboundTag").is_none());
+        assert_eq!(tv_rule["balancerTag"], json!(rule.smart_outbound_tag()));
+        assert_eq!(
+            balancer_of(&built, &rule.smart_outbound_tag())["selector"],
+            json!([built.outbound_tags[1]])
+        );
+    }
+
+    #[test]
+    fn compound_subscription_set_routes_through_the_narrowed_balancer() {
+        // Subscription + whitelist: A-1 / A-2 in sub-a, B-1 in sub-b; the
+        // whitelist keeps a single member of sub-a.
+        let a = sub_node("A-1", "a.example.com");
+        let b = sub_node("A-2", "b.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let mut set = subscription_set("sub", "stream.tv");
+        set.smart_include = vec!["A-2".into()];
+        let balancer_tag = format!("filter-{}", &set.id[..set.id.len().min(12)]);
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a"), (&c, "sub-b")]);
+        let built = build_xray_config(&[a.clone(), b.clone(), c.clone()], &opts).expect("build");
+        let stream_rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("stream.tv"))
+            .expect("stream.tv rule");
+        assert_eq!(stream_rule["balancerTag"], json!(balancer_tag));
+        assert_eq!(
+            balancer_of(&built, &balancer_tag)["selector"],
+            json!([built.outbound_tags[1]])
+        );
+
+        // Nothing in the subscription matches the keywords → no pool balancer,
+        // the rule falls back to the main target.
+        let mut set = subscription_set("sub", "stream.tv");
+        set.smart_include = vec!["B-".into()];
+        opts.rule_sets = vec![set];
+        let built = build_xray_config(&[a, b, c], &opts).expect("build");
+        assert!(
+            !built.value.to_string().contains("filter-"),
+            "no pool balancer for an empty pool"
+        );
+        let stream_rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("stream.tv"))
+            .unwrap();
+        assert_eq!(stream_rule["outboundTag"], built.selected_tag);
+    }
+
+    #[test]
+    fn per_rule_compound_pool_routes_through_its_own_balancer() {
+        let a = sub_node("A-1", "a.example.com");
+        let b = sub_node("A-2", "b.example.com");
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        rule.subscription_id = Some("sub-a".into());
+        rule.smart_include = vec!["A-2".into()];
+        let mut set = RuleSet::new_user("mixed", vec![rule.clone()]);
+        set.strategy = RuleSetStrategy::Smart;
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a")]);
+        let built = build_xray_config(&[a, b], &opts).expect("build");
+        let tv_rule = routing_rules(&built)
+            .iter()
+            .find(|r| r.to_string().contains("tv.com"))
+            .expect("tv.com rule");
+        assert_eq!(tv_rule["balancerTag"], json!(rule.smart_outbound_tag()));
+        assert_eq!(
+            balancer_of(&built, &rule.smart_outbound_tag())["selector"],
+            json!([built.outbound_tags[1]])
+        );
+    }
+
     #[test]
     fn per_rule_smart_keyword_pool_routes_through_balancer() {
         // The user's real shape: a Smart-strategy set holding rules with
@@ -2563,6 +2835,62 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             ))
         }
+    }
+
+    /// Subscription pools against the real core: a whole-set pool and a
+    /// per-rule pool inside a Mixed set both become leastPing balancers.
+    /// `run -test` does not resolve tag references (the unit tests pin those
+    /// down), but it proves the balancer + observatory + rule shape loads.
+    /// `cargo test --lib config::xray::tests::live_subscription_pool_config_validates -- --ignored`
+    #[test]
+    #[ignore = "needs the bundled dev xray binary"]
+    fn live_subscription_pool_config_validates() {
+        let bin = crate::core::find_bundled_core(None, CoreKind::Xray)
+            .expect("bundled xray binary — run the fetch-bundled-xray script");
+        // Loopback servers, one port per node so the computed ids stay apart.
+        // The fixture's REALITY key is a placeholder the real parser rejects —
+        // swap in a valid-format x25519 key like `live_config_validates`.
+        let pool_node = |name: &str, port: u16| {
+            let mut node = vless_node(name, None);
+            node.server = "127.0.0.1".into();
+            node.port = port;
+            if let Some(tls) = node.tls.as_mut() {
+                tls.reality_public_key = Some("a".repeat(43));
+            }
+            node.with_computed_id()
+        };
+        let a = pool_node("A-1", 443);
+        let b = pool_node("A-2", 8443);
+        let c = pool_node("B-1", 9443);
+        let mut per_rule = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        per_rule.subscription_id = Some("sub-b".into());
+        let mut mixed = RuleSet::new_user("mixed", vec![per_rule.clone()]);
+        mixed.strategy = RuleSetStrategy::Smart;
+        // A builtin remote set (geodata matcher) routed through a subscription
+        // pool as well: its rule carries a balancerTag instead of a tag.
+        let mut builtin =
+            crate::domain::build_builtin_remote_set(&crate::domain::BUILTIN_REMOTE_RULE_SETS[0]);
+        builtin.strategy = RuleSetStrategy::Subscription;
+        builtin.subscription_id = Some("sub-a".into());
+        // The whole-set pool is keyword-narrowed (compound subscription +
+        // whitelist): one member instead of sub-a's two.
+        let mut set = subscription_set("sub", "stream.tv");
+        set.smart_include = vec!["A-1".into()];
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set, mixed, builtin];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a"), (&c, "sub-b")]);
+        let built = build_xray_config(&[a, b, c], &opts).expect("build");
+        let balancers = built.value["routing"]["balancers"].as_array().unwrap();
+        assert_eq!(balancers.len(), 3, "one balancer per subscription pool");
+        assert!(built.value["observatory"].is_object());
+
+        xray_test_accepts(&bin, &built.value)
+            .expect("xray run -test accepts the subscription pools");
     }
 
     /// Full share-link pipeline against the real core: real-world shaped
@@ -3296,6 +3624,7 @@ mod tests {
         let nodes = vec![tls_node, plain_node];
 
         let base = || BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,

@@ -39,16 +39,20 @@ pub enum RuleTarget {
     Smart,
     /// Route through a named multi-hop chain (`chain_id` on [`Rule`]).
     Chain,
+    /// Pool of every node of one subscription (`subscription_id` on [`Rule`]),
+    /// optionally narrowed by the keyword filters (`smart_include` /
+    /// `smart_exclude`, same semantics as [`Self::Smart`]).
+    Subscription,
 }
 
 impl RuleTarget {
     pub fn outbound_tag(self) -> &'static str {
         match self {
             Self::Direct => "direct",
-            // Node/Smart/Chain resolve to a dynamic tag via
+            // Node/Smart/Chain/Subscription resolve to a dynamic tag via
             // `resolve_rule_outbound` in the config builder; "proxy" here is
             // only the static fallback used before that resolution runs.
-            Self::Proxy | Self::Node | Self::Smart | Self::Chain => "proxy",
+            Self::Proxy | Self::Node | Self::Smart | Self::Chain | Self::Subscription => "proxy",
             Self::Block => "block",
         }
     }
@@ -57,9 +61,15 @@ impl RuleTarget {
     pub fn clash_token(self) -> &'static str {
         match self {
             Self::Direct => "DIRECT",
-            Self::Proxy | Self::Node | Self::Smart | Self::Chain => "PROXY",
+            Self::Proxy | Self::Node | Self::Smart | Self::Chain | Self::Subscription => "PROXY",
             Self::Block => "REJECT",
         }
+    }
+
+    /// Rule-local node pool: keyword-filtered (`Smart`) or subscription-scoped
+    /// (`Subscription`). Both render as a `smart-<rule id>` pool group.
+    pub fn is_pool(self) -> bool {
+        matches!(self, Self::Smart | Self::Subscription)
     }
 }
 
@@ -79,10 +89,12 @@ pub struct Rule {
     /// Snapshot of node display name at save time (for stale-node UI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_name: Option<String>,
-    /// When `target == Smart`: whitelist — name must contain any keyword (OR). Empty = all.
+    /// When `target == Smart` (always) or `Subscription` (optional narrowing):
+    /// whitelist — name must contain any keyword (OR). Empty = all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub smart_include: Vec<String>,
-    /// When `target == Smart`: blacklist — name containing any keyword is skipped (OR).
+    /// When `target == Smart` (always) or `Subscription` (optional narrowing):
+    /// blacklist — name containing any keyword is skipped (OR).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub smart_exclude: Vec<String>,
     /// When `target == Chain`: stable id of the [`crate::domain::ProxyChain`] to route through.
@@ -91,12 +103,19 @@ pub struct Rule {
     /// Snapshot of chain display name at save time (for stale-chain UI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_name: Option<String>,
+    /// When `target == Subscription`: stable id of the subscription whose
+    /// nodes form the rule's pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Snapshot of subscription display name at save time (for stale-subscription UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_name: Option<String>,
 }
 
 impl Rule {
     pub fn new(rule_type: RuleType, payload: String, target: RuleTarget, ord: i32) -> Self {
         let payload = payload.trim().to_string();
-        let id = Self::compute_id(rule_type, &payload, target, None, &[], &[], None);
+        let id = Self::compute_id(rule_type, &payload, target, None, &[], &[], None, None);
         Self {
             id,
             ord,
@@ -110,6 +129,8 @@ impl Rule {
             smart_exclude: Vec::new(),
             chain_id: None,
             chain_name: None,
+            subscription_id: None,
+            subscription_name: None,
         }
     }
 
@@ -124,6 +145,15 @@ impl Rule {
         }
     }
 
+    /// The keyword filters of a rule-local pool: always for `Smart`, an
+    /// optional narrowing for `Subscription`, none for every other target.
+    fn keywords_take_part(target: RuleTarget) -> bool {
+        matches!(target, RuleTarget::Smart | RuleTarget::Subscription)
+    }
+
+    /// The id takes every identity component of a rule — one parameter each,
+    /// so the count is inherent to the shape it hashes.
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_id(
         rule_type: RuleType,
         payload: &str,
@@ -132,6 +162,7 @@ impl Rule {
         smart_include: &[String],
         smart_exclude: &[String],
         chain_id: Option<&str>,
+        subscription_id: Option<&str>,
     ) -> String {
         let mut h = Sha256::new();
         h.update(rule_type.as_str().as_bytes());
@@ -143,7 +174,7 @@ impl Rule {
             h.update(b"|");
             h.update(nid.as_bytes());
         }
-        if matches!(target, RuleTarget::Smart) {
+        if Self::keywords_take_part(target) {
             for k in smart_include {
                 h.update(b"|+");
                 h.update(k.as_bytes());
@@ -157,6 +188,15 @@ impl Rule {
             if let Some(cid) = chain_id.filter(|s| !s.is_empty()) {
                 h.update(b"|c");
                 h.update(cid.as_bytes());
+            }
+        }
+        // Two subscription-pool rules over the same payload differ only by
+        // their subscription — the pool tag derives from this id, so it must
+        // take part (same reason the keyword filters do).
+        if matches!(target, RuleTarget::Subscription) {
+            if let Some(sid) = subscription_id.filter(|s| !s.is_empty()) {
+                h.update(b"|s");
+                h.update(sid.as_bytes());
             }
         }
         hex::encode(&h.finalize()[..12])
@@ -245,9 +285,9 @@ pub struct RuleSet {
     pub enabled: bool,
     #[serde(default)]
     pub ownership: RuleSetOwnership,
-    /// Ordinary groups apply one strategy to every item. `Node`/`Filter` are
-    /// whole-set pins (parameters below); `Smart` (Mixed) preserves the
-    /// legacy per-item target / node-pool settings.
+    /// Ordinary groups apply one strategy to every item. `Node`/`Filter`/
+    /// `Subscription` are whole-set pins (parameters below); `Smart` (Mixed)
+    /// preserves the legacy per-item target / node-pool settings.
     #[serde(default)]
     pub strategy: RuleSetStrategy,
     /// When `strategy == Node`: stable node id the whole set is pinned to.
@@ -262,10 +302,12 @@ pub struct RuleSet {
     /// empty vec (or a single entry, never stored) means plain single-pin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_ids: Vec<String>,
-    /// When `strategy == Filter`: whitelist — name must contain any keyword (OR). Empty = all.
+    /// When `strategy == Filter` (always) or `Subscription` (optional narrowing):
+    /// whitelist — name must contain any keyword (OR). Empty = all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub smart_include: Vec<String>,
-    /// When `strategy == Filter`: blacklist — name containing any keyword is skipped (OR).
+    /// When `strategy == Filter` (always) or `Subscription` (optional narrowing):
+    /// blacklist — name containing any keyword is skipped (OR).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub smart_exclude: Vec<String>,
     /// When `strategy == Chain`: stable id of the [`crate::domain::ProxyChain`] the whole set routes through.
@@ -274,6 +316,13 @@ pub struct RuleSet {
     /// Snapshot of chain display name at pin time (for stale-chain UI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_name: Option<String>,
+    /// When `strategy == Subscription`: stable id of the subscription whose
+    /// nodes form the whole-set pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Snapshot of subscription display name at pin time (for stale-subscription UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_name: Option<String>,
     /// Whole-set DNS resolver policy, independent from the route strategy.
     #[serde(default)]
     pub dns_strategy: RuleSetDnsStrategy,
@@ -310,6 +359,10 @@ pub enum RuleSetStrategy {
     Filter,
     /// Whole set routed through a named multi-hop chain (`chain_id` on [`RuleSet`]).
     Chain,
+    /// Whole set routed to a pool of every node of one subscription
+    /// (`subscription_id` on [`RuleSet`]), optionally narrowed by the
+    /// set-level keyword filters (`smart_include`/`smart_exclude`).
+    Subscription,
     /// Per-item route/DNS decisions (emergent "Mixed" tag).
     Smart,
 }
@@ -342,6 +395,7 @@ impl RuleSetStrategy {
             RuleTarget::Node => Self::Node,
             RuleTarget::Smart => Self::Filter,
             RuleTarget::Chain => Self::Chain,
+            RuleTarget::Subscription => Self::Subscription,
         }
     }
 
@@ -350,7 +404,7 @@ impl RuleSetStrategy {
             Self::Proxy => Some(RuleTarget::Proxy),
             Self::Direct => Some(RuleTarget::Direct),
             Self::Block => Some(RuleTarget::Block),
-            Self::Node | Self::Filter | Self::Smart | Self::Chain => None,
+            Self::Node | Self::Filter | Self::Chain | Self::Subscription | Self::Smart => None,
         }
     }
 
@@ -358,9 +412,12 @@ impl RuleSetStrategy {
     /// Block has no editable DNS policy because it always emits DNS reject.
     pub fn recommended_dns_strategy(self) -> Option<RuleSetDnsStrategy> {
         match self {
-            Self::Proxy | Self::Node | Self::Filter | Self::Smart | Self::Chain => {
-                Some(RuleSetDnsStrategy::Remote)
-            }
+            Self::Proxy
+            | Self::Node
+            | Self::Filter
+            | Self::Chain
+            | Self::Subscription
+            | Self::Smart => Some(RuleSetDnsStrategy::Remote),
             Self::Direct => Some(RuleSetDnsStrategy::Local),
             Self::Block => None,
         }
@@ -374,8 +431,9 @@ pub struct RemoteRuleSetConfig {
     pub format: String,
     #[serde(default = "default_update_interval")]
     pub update_interval: String,
-    /// Whole-set route strategy. `node`/`smart` pin the set via the set-level
-    /// `node_id` / `smart_include`/`smart_exclude` fields on [`RuleSet`].
+    /// Whole-set route strategy. `node`/`smart`/`subscription` pin the set
+    /// via the set-level `node_id` / `smart_include`/`smart_exclude` /
+    /// `subscription_id` fields on [`RuleSet`].
     pub target: RuleTarget,
     /// Rust-managed downloaded source JSON or binary SRS file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,6 +525,8 @@ impl RuleSet {
             smart_exclude: Vec::new(),
             chain_id: None,
             chain_name: None,
+            subscription_id: None,
+            subscription_name: None,
             dns_strategy: RuleSetDnsStrategy::Remote,
             remote: None,
             dns_rules: Vec::new(),
@@ -511,6 +571,16 @@ impl RuleSet {
     /// exactly like a Filter set, only with hand-picked members.
     pub fn is_node_pool(&self) -> bool {
         self.strategy == RuleSetStrategy::Node && self.node_ids.len() >= 2
+    }
+
+    /// Whole-set node pool routed through the `smart-<id>` group: a keyword
+    /// Filter pool, an explicit multi-node pool, or a subscription pool.
+    /// These route as one group and never contribute per-rule selectors.
+    pub fn is_pool(&self) -> bool {
+        matches!(
+            self.strategy,
+            RuleSetStrategy::Filter | RuleSetStrategy::Subscription
+        ) || self.is_node_pool()
     }
 }
 
@@ -572,6 +642,11 @@ pub struct RuleSetSummary {
     pub chain_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_name: Option<String>,
+    /// When strategy is `subscription`: whole-set subscription id (+ name snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_name: Option<String>,
     pub dns_strategy: RuleSetDnsStrategy,
     /// Restorable by Reset: only the bundled remote rule sets.
     #[serde(default)]
@@ -938,6 +1013,10 @@ mod tests {
             RuleSetStrategy::Filter.recommended_dns_strategy(),
             Some(RuleSetDnsStrategy::Remote)
         );
+        assert_eq!(
+            RuleSetStrategy::Subscription.recommended_dns_strategy(),
+            Some(RuleSetDnsStrategy::Remote)
+        );
         assert_eq!(RuleSetStrategy::Block.recommended_dns_strategy(), None);
     }
 
@@ -952,12 +1031,140 @@ mod tests {
             RuleSetStrategy::from_target(RuleTarget::Smart),
             RuleSetStrategy::Filter
         );
+        assert_eq!(
+            RuleSetStrategy::from_target(RuleTarget::Subscription),
+            RuleSetStrategy::Subscription
+        );
         assert_eq!(RuleSetStrategy::Node.route_target(), None);
         assert_eq!(RuleSetStrategy::Filter.route_target(), None);
+        assert_eq!(RuleSetStrategy::Subscription.route_target(), None);
         assert_eq!(
             RuleSetStrategy::Proxy.route_target(),
             Some(RuleTarget::Proxy)
         );
+    }
+
+    #[test]
+    fn subscription_pools_are_whole_set_pools() {
+        let mut set = RuleSet::new_user("机场 A", vec![]);
+        set.strategy = RuleSetStrategy::Subscription;
+        set.subscription_id = Some("sub-a".into());
+        assert!(set.is_pool());
+        // Plain strategies and the single node pin are not pools.
+        set.strategy = RuleSetStrategy::Proxy;
+        assert!(!set.is_pool());
+        set.strategy = RuleSetStrategy::Node;
+        set.node_id = Some("node-1".into());
+        assert!(!set.is_pool());
+        // Per-rule pools: keyword and subscription targets, nothing else.
+        assert!(RuleTarget::Smart.is_pool());
+        assert!(RuleTarget::Subscription.is_pool());
+        assert!(!RuleTarget::Node.is_pool());
+        assert!(!RuleTarget::Proxy.is_pool());
+        // Exports as PROXY like every other proxied target.
+        assert_eq!(RuleTarget::Subscription.clash_token(), "PROXY");
+        assert_eq!(RuleTarget::Subscription.outbound_tag(), "proxy");
+    }
+
+    #[test]
+    fn subscription_pool_rule_ids_depend_on_the_subscription() {
+        let payload = "netflix.com";
+        let a = Rule::compute_id(
+            RuleType::DomainSuffix,
+            payload,
+            RuleTarget::Subscription,
+            None,
+            &[],
+            &[],
+            None,
+            Some("sub-a"),
+        );
+        let b = Rule::compute_id(
+            RuleType::DomainSuffix,
+            payload,
+            RuleTarget::Subscription,
+            None,
+            &[],
+            &[],
+            None,
+            Some("sub-b"),
+        );
+        assert_ne!(a, b);
+        // Pre-feature callers (no subscription argument) hash exactly as
+        // before, so stored rule ids never drift.
+        let none = Rule::compute_id(
+            RuleType::DomainSuffix,
+            payload,
+            RuleTarget::Subscription,
+            None,
+            &[],
+            &[],
+            None,
+            None,
+        );
+        assert_ne!(a, none);
+    }
+
+    #[test]
+    fn subscription_pool_rule_ids_depend_on_the_keyword_narrowing() {
+        let id = |include: &[&str], exclude: &[&str]| {
+            let to_list =
+                |list: &[&str]| -> Vec<String> { list.iter().map(|k| k.to_string()).collect() };
+            Rule::compute_id(
+                RuleType::DomainSuffix,
+                "netflix.com",
+                RuleTarget::Subscription,
+                None,
+                &to_list(include),
+                &to_list(exclude),
+                None,
+                Some("sub-a"),
+            )
+        };
+        // Two compound rules over the same payload + subscription differ only
+        // by their keywords — the pool tag derives from this id, so they must
+        // not share one.
+        assert_ne!(id(&["HK"], &[]), id(&[], &[]));
+        assert_ne!(id(&["HK"], &[]), id(&["JP"], &[]));
+        assert_ne!(id(&[], &["JP"]), id(&[], &[]));
+        // A pure subscription pool hashes exactly as before the keywords
+        // joined in — stored rule ids never drift.
+        assert_eq!(
+            id(&[], &[]),
+            Rule::compute_id(
+                RuleType::DomainSuffix,
+                "netflix.com",
+                RuleTarget::Subscription,
+                None,
+                &[],
+                &[],
+                None,
+                Some("sub-a"),
+            )
+        );
+    }
+
+    #[test]
+    fn subscription_fields_roundtrip_and_default_absent() {
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            "x.com".into(),
+            RuleTarget::Subscription,
+            1,
+        );
+        rule.subscription_id = Some("sub-a".into());
+        rule.subscription_name = Some("机场 A".into());
+        let text = serde_json::to_string(&rule).unwrap();
+        assert!(text.contains("\"subscription_id\":\"sub-a\""));
+        let back: Rule = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.subscription_id.as_deref(), Some("sub-a"));
+        // A store written before the field existed still parses.
+        let legacy: Rule = serde_json::from_str(
+            r#"{"id":"a","ord":1,"type":"domain","payload":"x.com","target":"proxy","enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.subscription_id, None);
+        assert_eq!(legacy.subscription_name, None);
     }
 
     #[test]

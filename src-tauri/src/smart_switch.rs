@@ -1372,6 +1372,15 @@ enum SmartPoolSource {
     },
     /// Whole-set explicit node pool (`RuleSet::node_ids`).
     Explicit { node_ids: Vec<String> },
+    /// Subscription pool (`subscription_id`): every node of that
+    /// subscription, resolved through the node → subscription map the
+    /// caller passes to [`SmartPool::member_nodes`], narrowed by the
+    /// optional keyword filters (both empty = the whole subscription).
+    Subscription {
+        subscription_id: String,
+        include: Vec<String>,
+        exclude: Vec<String>,
+    },
 }
 
 impl SmartPool {
@@ -1379,7 +1388,13 @@ impl SmartPool {
         format!("smart-{}", &self.id[..self.id.len().min(16)])
     }
 
-    fn member_nodes(&self, nodes: &[ProxyNode]) -> Vec<ProxyNode> {
+    /// Pool members among `nodes`. `node_subscriptions` (node id →
+    /// subscription id) feeds subscription pools; the other sources ignore it.
+    fn member_nodes(
+        &self,
+        nodes: &[ProxyNode],
+        node_subscriptions: &std::collections::HashMap<String, String>,
+    ) -> Vec<ProxyNode> {
         match &self.source {
             SmartPoolSource::Keywords { include, exclude } => nodes
                 .iter()
@@ -1391,13 +1406,24 @@ impl SmartPool {
                 .filter(|n| node_ids.iter().any(|id| id == &n.id))
                 .cloned()
                 .collect(),
+            SmartPoolSource::Subscription {
+                subscription_id,
+                include,
+                exclude,
+            } => nodes
+                .iter()
+                .filter(|n| node_subscriptions.get(&n.id) == Some(subscription_id))
+                .filter(|n| crate::domain::name_matches_keywords(&n.name, include, exclude))
+                .cloned()
+                .collect(),
         }
     }
 }
 
-/// Enabled smart pools to maintain: per-rule keyword pools inside Mixed sets,
-/// one per Filter-strategy set (local or remote), and one per explicit
-/// node-pool set (strategy Node with 2+ hand-picked members).
+/// Enabled smart pools to maintain: per-rule keyword/subscription pools
+/// inside Mixed sets, one per Filter-strategy set (local or remote), one per
+/// explicit node-pool set (strategy Node with 2+ hand-picked members), and
+/// one per subscription-pool set.
 fn collect_enabled_smart_pools(state: &AppState) -> Vec<SmartPool> {
     state
         .with_store(|store| {
@@ -1412,6 +1438,15 @@ fn collect_enabled_smart_pools(state: &AppState) -> Vec<SmartPool> {
                             exclude: set.smart_exclude.clone(),
                         },
                     }),
+                    RuleSetStrategy::Subscription => out.push(SmartPool {
+                        id: set.id.clone(),
+                        label: set.name.clone(),
+                        source: SmartPoolSource::Subscription {
+                            subscription_id: set.subscription_id.clone().unwrap_or_default(),
+                            include: set.smart_include.clone(),
+                            exclude: set.smart_exclude.clone(),
+                        },
+                    }),
                     RuleSetStrategy::Node if set.is_node_pool() => out.push(SmartPool {
                         id: set.id.clone(),
                         label: set.name.clone(),
@@ -1420,18 +1455,11 @@ fn collect_enabled_smart_pools(state: &AppState) -> Vec<SmartPool> {
                         },
                     }),
                     RuleSetStrategy::Smart => {
-                        for r in set
-                            .rules
-                            .iter()
-                            .filter(|r| r.enabled && matches!(r.target, RuleTarget::Smart))
-                        {
+                        for r in set.rules.iter().filter(|r| r.enabled && r.target.is_pool()) {
                             out.push(SmartPool {
                                 id: r.id.clone(),
                                 label: r.payload.clone(),
-                                source: SmartPoolSource::Keywords {
-                                    include: r.smart_include.clone(),
-                                    exclude: r.smart_exclude.clone(),
-                                },
+                                source: pool_source_for_rule(r),
                             });
                         }
                     }
@@ -1441,6 +1469,22 @@ fn collect_enabled_smart_pools(state: &AppState) -> Vec<SmartPool> {
             Ok(out)
         })
         .unwrap_or_default()
+}
+
+/// Pool source of a per-rule pool rule (keyword, or subscription with its
+/// optional keyword narrowing).
+fn pool_source_for_rule(rule: &Rule) -> SmartPoolSource {
+    match rule.target {
+        RuleTarget::Subscription => SmartPoolSource::Subscription {
+            subscription_id: rule.subscription_id.clone().unwrap_or_default(),
+            include: rule.smart_include.clone(),
+            exclude: rule.smart_exclude.clone(),
+        },
+        _ => SmartPoolSource::Keywords {
+            include: rule.smart_include.clone(),
+            exclude: rule.smart_exclude.clone(),
+        },
+    }
 }
 
 /// Maintain smart-pool selectors (independent of global smart_switch toggle).
@@ -1458,10 +1502,11 @@ async fn tick_smart_rules(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
 
-    let (all_nodes, probe_url, settings) = {
+    let (all_nodes, node_subscriptions, probe_url, settings) = {
         let store = state.lock_store();
         (
             store.enabled_nodes(),
+            store.enabled_node_subscriptions(),
             store.settings.probe_url.clone(),
             store.settings.clone(),
         )
@@ -1484,17 +1529,28 @@ async fn tick_smart_rules(state: &AppState) -> Result<(), String> {
         .collect();
 
     for pool in pools {
-        if let Err(e) = maintain_smart_pool(state, &pool, &nodes, &probe_url, api.clone()).await {
+        if let Err(e) = maintain_smart_pool(
+            state,
+            &pool,
+            &nodes,
+            &node_subscriptions,
+            &probe_url,
+            api.clone(),
+        )
+        .await
+        {
             app_log::info("smart_switch", format!("smart pool {}: {e}", pool.label));
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn maintain_smart_pool(
     state: &AppState,
     pool: &SmartPool,
     nodes: &[ProxyNode],
+    node_subscriptions: &std::collections::HashMap<String, String>,
     probe_url: &str,
     api: crate::api::ClashApi,
 ) -> Result<(), String> {
@@ -1514,7 +1570,7 @@ async fn maintain_smart_pool(
     }
 
     let ejected = ctrl().ejected_ids();
-    let mut members = pool.member_nodes(nodes);
+    let mut members = pool.member_nodes(nodes, node_subscriptions);
     if members.is_empty() {
         return Ok(());
     }
@@ -1831,33 +1887,128 @@ mod scan_decision_tests {
     }
 
     #[test]
-    fn verify_shortlist_empty_when_all_fail() {
+    fn verify_shortlist_empty_when_all_fails() {
         let batch = vec![node("a"), node("b")];
         let pings = vec![result("a", None), result("b", None)];
         assert!(verify_shortlist(&pings, &batch, 3).is_empty());
     }
+
+    #[test]
+    fn subscription_pool_members_come_from_the_node_subscription_map() {
+        use crate::domain::{RuleTarget, RuleType};
+        // Two subscriptions; sub-a carries one HK and one JP node.
+        let nodes = vec![node("hk-1"), node("jp-1"), node("hk-2")];
+        let subs: std::collections::HashMap<String, String> =
+            [("hk-1", "sub-a"), ("jp-1", "sub-a"), ("hk-2", "sub-b")]
+                .into_iter()
+                .map(|(node, sub)| (node.to_string(), sub.to_string()))
+                .collect();
+        let pool = |subscription: &str, include: &[&str], exclude: &[&str]| SmartPool {
+            id: "set-1".to_string(),
+            label: "订阅池".to_string(),
+            source: SmartPoolSource::Subscription {
+                subscription_id: subscription.to_string(),
+                include: include.iter().map(|k| k.to_string()).collect(),
+                exclude: exclude.iter().map(|k| k.to_string()).collect(),
+            },
+        };
+        let ids =
+            |members: Vec<ProxyNode>| members.into_iter().map(|n| n.id).collect::<Vec<String>>();
+
+        // Members = exactly the subscription's nodes, in node order.
+        assert_eq!(
+            ids(pool("sub-a", &[], &[]).member_nodes(&nodes, &subs)),
+            vec!["hk-1", "jp-1"]
+        );
+        assert_eq!(
+            ids(pool("sub-b", &[], &[]).member_nodes(&nodes, &subs)),
+            vec!["hk-2"]
+        );
+        // The pool id doubles as the group tag source — same `smart-<id>`
+        // group the config builder emits for the set.
+        assert_eq!(pool("sub-a", &[], &[]).group(), "smart-set-1");
+
+        // Compound (subscription + keywords): the whitelist narrows *within*
+        // the subscription — the other subscription's matching node stays out.
+        assert_eq!(
+            ids(pool("sub-a", &["hk"], &[]).member_nodes(&nodes, &subs)),
+            vec!["hk-1"]
+        );
+        assert_eq!(
+            ids(pool("sub-a", &[], &["jp"]).member_nodes(&nodes, &subs)),
+            vec!["hk-1"]
+        );
+        assert_eq!(
+            ids(pool("sub-a", &["hk", "jp"], &[]).member_nodes(&nodes, &subs)),
+            vec!["hk-1", "jp-1"],
+            "whitelist keywords are OR-ed, like every keyword pool"
+        );
+        // Nothing in the subscription matches → empty pool (config already
+        // fell back to the main group).
+        assert!(pool("sub-a", &["sg"], &[])
+            .member_nodes(&nodes, &subs)
+            .is_empty());
+
+        // Subscription deleted → no members, so the pool tick is a no-op
+        // (the generated config already fell back to the main group).
+        assert!(pool("sub-gone", &[], &[])
+            .member_nodes(&nodes, &subs)
+            .is_empty());
+        // Subscription disabled → absent from the store's map → same result.
+        let disabled = std::collections::HashMap::new();
+        assert!(pool("sub-a", &[], &[])
+            .member_nodes(&nodes, &disabled)
+            .is_empty());
+
+        // Per-rule pools: a subscription-target rule maps to the same source,
+        // keywords included.
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            "x.com".into(),
+            RuleTarget::Subscription,
+            1,
+        );
+        rule.subscription_id = Some("sub-b".into());
+        rule.smart_include = vec!["HK".into()];
+        let SmartPoolSource::Subscription {
+            subscription_id,
+            include,
+            ..
+        } = pool_source_for_rule(&rule)
+        else {
+            panic!("subscription-target rule must map to a subscription pool")
+        };
+        assert_eq!(subscription_id, "sub-b");
+        assert_eq!(include, vec!["HK".to_string()]);
+        // Keyword pools keep their source.
+        let mut keyword = Rule::new(RuleType::DomainSuffix, "x.com".into(), RuleTarget::Smart, 1);
+        keyword.smart_include = vec!["HK".into()];
+        assert!(matches!(
+            pool_source_for_rule(&keyword),
+            SmartPoolSource::Keywords { .. }
+        ));
+    }
 }
 
-/// Immediate probe for one smart rule (e.g. after save). Best-effort.
+/// Immediate probe for one per-rule pool (keyword or subscription, e.g.
+/// after save). Best-effort.
 pub async fn refresh_smart_rule_now(state: &AppState, rule: &Rule) -> Result<(), String> {
-    if !matches!(rule.target, RuleTarget::Smart) || !rule.enabled {
+    if !rule.target.is_pool() || !rule.enabled {
         return Ok(());
     }
     let pool = SmartPool {
         id: rule.id.clone(),
         label: rule.payload.clone(),
-        source: SmartPoolSource::Keywords {
-            include: rule.smart_include.clone(),
-            exclude: rule.smart_exclude.clone(),
-        },
+        source: pool_source_for_rule(rule),
     };
     if !state.is_core_running() {
         return Ok(());
     }
-    let (all_nodes, probe_url, settings) = {
+    let (all_nodes, node_subscriptions, probe_url, settings) = {
         let store = state.lock_store();
         (
             store.enabled_nodes(),
+            store.enabled_node_subscriptions(),
             store.settings.probe_url.clone(),
             store.settings.clone(),
         )
@@ -1879,5 +2030,5 @@ pub async fn refresh_smart_rule_now(state: &AppState, rule: &Rule) -> Result<(),
         let mut map = RULE_STATE.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(&pool.id);
     }
-    maintain_smart_pool(state, &pool, &nodes, &probe_url, api).await
+    maintain_smart_pool(state, &pool, &nodes, &node_subscriptions, &probe_url, api).await
 }

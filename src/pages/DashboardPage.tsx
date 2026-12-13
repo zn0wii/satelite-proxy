@@ -37,6 +37,7 @@ import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { HeroVisual } from "../components/HeroVisual";
 import { SimpleTrafficSpark } from "../ui/simple/SimpleTrafficSpark";
+import { subLabel } from "../nodeTooltip";
 import type {
   AutoSelectMode,
   CoreKind,
@@ -901,6 +902,15 @@ function coreDisplayName(kind: string | null | undefined): string {
             .join(" · ")
         : t("dashboard.desc");
 
+  // Owning subscription of the node in use — the same inline
+  // `名字(id:末4位)` format as the node hover card and group headers, so
+  // same-name subscriptions stay apart. Absent for custom configs and for
+  // nodes without a subscription.
+  const currentNodeSub =
+    running && !customRuntime && currentNode
+      ? subLabel(currentNode.subscription_name, currentNode.subscription_id)
+      : undefined;
+
   // Long node names shrink to one line instead of wrapping the hero.
   const heroTitleRef = useSingleLineFit<HTMLHeadingElement>(heroTitle ?? "");
 
@@ -1097,7 +1107,9 @@ function coreDisplayName(kind: string | null | undefined): string {
             title={
               customRuntime
                 ? proxy?.runtime_profile_id || heroTitle || undefined
-                : heroTitle ?? undefined
+                : currentNodeSub
+                  ? `${heroTitle}\n${currentNodeSub}`
+                  : heroTitle ?? undefined
             }
           >
             {heroTitle == null ? (
@@ -1113,6 +1125,14 @@ function coreDisplayName(kind: string | null | undefined): string {
               heroSub
             )}
           </p>
+          {currentNodeSub && (
+            <p
+              className="dash-hero-sub"
+              title={t("dashboard.currentNodeSub", { name: currentNodeSub })}
+            >
+              {t("dashboard.currentNodeSub", { name: currentNodeSub })}
+            </p>
+          )}
 
           <div className="dash-hero-actions">
             {!running ? (

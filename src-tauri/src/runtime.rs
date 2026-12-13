@@ -2442,6 +2442,7 @@ pub(crate) fn build_options(store: &AppStore, api_secret: String) -> BuildOption
         log_level: "info".into(),
         rules: store.enabled_rules_sorted(),
         rule_sets: store.enabled_rule_sets(),
+        node_subscriptions: store.enabled_node_subscriptions(),
         pools: store.pools.clone(),
         chains: store.chains.clone(),
         tun_enabled: store.settings.tun_enabled,

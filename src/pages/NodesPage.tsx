@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   generateSingboxConfig,
   getProxyStatus,
@@ -25,6 +32,7 @@ import { groupNodes, type GroupBy } from "../nodeGroups";
 import { GlassSeg } from "../components/GlassSeg";
 import { waitForCoreRestart } from "../coreBusy";
 import { useVirtualRange } from "../hooks/useVirtualRange";
+import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { filterCustomNodes, applyCustomLatency, sortNodes, type CustomLatencyMap } from "../customNodes";
 import { createLatencyResultBuffer } from "../latencyStream";
 import type { AutoSelectMode, ProxyNode, SortMode, ViewMode } from "../types";
@@ -32,6 +40,16 @@ import type { AutoSelectMode, ProxyNode, SortMode, ViewMode } from "../types";
 const VIRTUALIZE_AFTER = 200;
 const LIST_ROW_HEIGHT = 49;
 const GRID_ROW_HEIGHT = 94;
+/** Render items kept on each side of a row the locate button scrolls to
+ *  while it sits outside the virtualizer's measured window (see withLocated):
+ *  enough to cover the viewport plus overscan in both views. */
+const LOCATE_CONTEXT_ITEMS = 24;
+/** How long the locate outline shows on the row it scrolled to. */
+const LOCATE_FLASH_MS = 1600;
+/** Backstop for a pending locate (see the locate effects): the virtualizer
+ *  normally re-measures a frame or two after the scroll; past this the
+ *  override is dropped regardless. */
+const LOCATE_SETTLE_MS = 1000;
 
 /** Slim group header band height (px). */
 const NODE_GROUP_H = 30;
@@ -77,6 +95,76 @@ type ListItem = GroupHeaderItem | { type: "node"; n: ProxyNode; h: number };
  *  bug) overstated the virtual total ~cols× and the initial window only
  *  rendered a couple of rows past the fold. */
 type GridItem = GroupHeaderItem | { type: "row"; nodes: ProxyNode[]; h: number };
+
+/** Slice of the render items that is mounted — see visibleWindow. */
+interface ItemWindow {
+  first: number;
+  last: number;
+  top: number;
+  bottom: number;
+  bottomPad: number;
+}
+
+/** One virtualizer's output for the current commit (useVirtualRange). */
+type VirtualRange = ReturnType<typeof useVirtualRange>;
+
+/** Index of the item holding a node: list items are one node each, grid
+ *  items one row of cards. -1 when the node isn't in the rendered set. */
+function locateIndex(items: ListItem[] | GridItem[], id: string): number {
+  return items.findIndex((item) =>
+    item.type === "node"
+      ? item.n.id === id
+      : item.type === "row" && item.nodes.some((n) => n.id === id),
+  );
+}
+
+/** Locate override: while a locate is pending and its row sits outside the
+ *  measured window, swap in a small window centred on it. scrollIntoView
+ *  needs the row mounted, and a local window beats rendering everything
+ *  between the viewport and a distant row. A no-op once the measured
+ *  window has caught up with the scroll. */
+function withLocated(
+  items: ListItem[] | GridItem[],
+  offsets: number[],
+  win: ItemWindow,
+  locateId: string | null,
+): ItemWindow {
+  const idx = locateId ? locateIndex(items, locateId) : -1;
+  if (idx < 0 || (idx >= win.first && idx < win.last)) return win;
+  const first = Math.max(0, idx - LOCATE_CONTEXT_ITEMS);
+  const last = Math.min(items.length, idx + LOCATE_CONTEXT_ITEMS + 1);
+  const total = offsets[items.length] ?? 0;
+  const bottom = offsets[last] ?? total;
+  return {
+    first,
+    last,
+    top: offsets[first],
+    bottom,
+    bottomPad: Math.max(0, total - bottom),
+  };
+}
+
+/** Outline pulse on the row/card the locate button scrolled to. Played on
+ *  the element itself (Web Animations, not a class) so a repeated locate
+ *  always replays it — a class React drops and re-adds may never be seen
+ *  off by the browser. Reduced motion gets the same outline held still. */
+function flashRow(el: HTMLElement) {
+  const accent =
+    getComputedStyle(el).getPropertyValue("--primary").trim() || "currentColor";
+  const ring = `inset 0 0 0 2px ${accent}`;
+  const keyframes = window.matchMedia?.(
+    "(prefers-reduced-motion: reduce)",
+  ).matches
+    ? [{ boxShadow: ring }, { boxShadow: ring }]
+    : [
+        { boxShadow: "inset 0 0 0 2px transparent", offset: 0 },
+        { boxShadow: ring, offset: 0.1 },
+        { boxShadow: "inset 0 0 0 2px transparent", offset: 0.22 },
+        { boxShadow: ring, offset: 0.34 },
+        { boxShadow: "inset 0 0 0 2px transparent", offset: 1 },
+      ];
+  el.animate(keyframes, { duration: LOCATE_FLASH_MS, easing: "ease-out" });
+}
 
 /** Render latency cell: spinner / ms / timeout / needs-core / dash */
 function LatencyDisplay({
@@ -176,6 +264,23 @@ export function NodesPage() {
   const [delegatedCores, setDelegatedCores] = useState<Map<string, string>>(
     new Map(),
   );
+  // "Locate current node" (toolbar): the node to scroll to, from the click
+  // until the virtualizer has re-measured at the new scroll position (see
+  // the locate effects below). The tick makes every click its own request,
+  // even for the same node while an earlier one is still pending.
+  const [locateId, setLocateId] = useState<string | null>(null);
+  const [locateTick, setLocateTick] = useState(0);
+  const flashedTickRef = useRef(-1);
+  // Tick of the latest click (the settle timer must not end a newer locate),
+  // what the last locate scroll did (see step 2), and that timer.
+  const locateTickRef = useRef(0);
+  const locateScrollRef = useRef<{ moved: boolean; px: VirtualRange | null }>({
+    moved: false,
+    px: null,
+  });
+  const locateTimerRef = useRef(0);
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => () => window.clearTimeout(locateTimerRef.current), []);
   // Batch-test streaming: the rAF buffer between channel messages and state
   // (see latencyStream.ts); stopped on unmount so no flush lands post-dismount.
   const latencyBufferRef = useRef<ReturnType<
@@ -188,12 +293,24 @@ export function NodesPage() {
 
   // Core switches from the toolbar ⋯ menu don't remount this page — track
   // the live core type so the real-latency button's disabled state follows.
+  // The same snapshots carry the node in use: smart switch and kernel
+  // auto-select move it without this page reloading, so the row marker
+  // follows the status rather than the mount-time settings read. A status
+  // requested just before a click lands can still name the previous node —
+  // while a pick is in flight the marker stays with the optimistic value.
   useEffect(
     () =>
       onProxySnapshot((status) => {
         setXrayCore((status.core_type ?? "singbox") === "xray");
+        if (!busyId && !switching) setCurrentId(status.current_node_id ?? null);
       }),
-    [],
+    [busyId, switching],
+  );
+  // Nothing else polls the status while this page is up (the dashboard is
+  // unmounted), so ask for fresh snapshots ourselves while visible.
+  useVisibleInterval(
+    () => getProxyStatus().catch(() => undefined),
+    3000,
   );
 
   // Live latency pushes: probe writes accepted by the store (manual batch
@@ -441,7 +558,7 @@ export function NodesPage() {
     offsets: number[],
     startPx: number,
     endPx: number,
-  ) {
+  ): ItemWindow {
     let lo = 0;
     let hi = items.length;
     while (lo < hi) {
@@ -477,7 +594,10 @@ export function NodesPage() {
     enabled: virtualized,
     overscanRows: 400,
   });
-  const listWin = useMemo(
+  // `…WinMeasured` is the virtualizer's window; `…Win` is what gets
+  // rendered — that one, or the locate override while a pending locate
+  // points outside it.
+  const listWinMeasured = useMemo(
     () =>
       visibleWindow(
         listItems,
@@ -487,7 +607,7 @@ export function NodesPage() {
       ),
     [listItems, listOffsets, listPx],
   );
-  const gridWin = useMemo(
+  const gridWinMeasured = useMemo(
     () =>
       visibleWindow(
         gridItems,
@@ -497,6 +617,110 @@ export function NodesPage() {
       ),
     [gridItems, gridOffsets, gridPx],
   );
+  const listWin = useMemo(
+    () =>
+      virtualized
+        ? withLocated(listItems, listOffsets, listWinMeasured, locateId)
+        : listWinMeasured,
+    [virtualized, listItems, listOffsets, listWinMeasured, locateId],
+  );
+  const gridWin = useMemo(
+    () =>
+      virtualized
+        ? withLocated(gridItems, gridOffsets, gridWinMeasured, locateId)
+        : gridWinMeasured,
+    [virtualized, gridItems, gridOffsets, gridWinMeasured, locateId],
+  );
+  // The virtualizer outputs of the current commit, for the locate effects
+  // (step 1 reads them at layout-effect time, step 2 compares identities).
+  const latestPxRef = useRef<{ list: VirtualRange; grid: VirtualRange } | null>(
+    null,
+  );
+  latestPxRef.current = { list: listPx, grid: gridPx };
+
+  // Locate, step 1: runs after every commit while a locate is pending, until
+  // it has acted once for this click. Once the target is part of the rendered
+  // set, it opens the group if it was collapsed, then scrolls the row to the
+  // middle of the viewport and flashes it. The row may only be mounted a few
+  // commits after the click — the filter reset re-queries the list, a
+  // distant row waits for the override window — so earlier runs just return
+  // and the effect comes back on the next commit.
+  useLayoutEffect(() => {
+    if (!locateId || loading) return;
+    if (flashedTickRef.current === locateTick) return;
+    const items = viewMode === "list" ? listItems : gridItems;
+    const group = groups.find((g) => g.nodes.some((n) => n.id === locateId));
+    if (group && collapsedGroups.has(group.key)) {
+      toggleGroup(group.key);
+      return;
+    }
+    if (locateIndex(items, locateId) < 0) {
+      setLocateId(null);
+      setError(t("nodes.locateNotFound"));
+      return;
+    }
+    const row = pageRef.current?.querySelector<HTMLElement>(
+      `[data-node-id="${CSS.escape(locateId)}"]`,
+    );
+    if (!row) return;
+    flashedTickRef.current = locateTick;
+
+    // What this scroll did, for step 2. `.main` is the scroller the
+    // virtualizer listens to (useVirtualRange's default).
+    const scroller = row.closest<HTMLElement>(".main");
+    const before = scroller?.scrollTop ?? 0;
+    row.scrollIntoView({ block: "center" });
+    locateScrollRef.current = {
+      moved: (scroller?.scrollTop ?? 0) !== before,
+      px: latestPxRef.current?.[viewMode] ?? null,
+    };
+    flashRow(row);
+
+    // Backstop: the virtualizer does not always deliver a fresh measurement
+    // after a scroll (its listeners are not re-armed by a view switch, and
+    // rAF is suspended while the window is hidden). A pending locate holds
+    // the override, which must not outlive the scroll by much.
+    const tick = locateTick;
+    window.clearTimeout(locateTimerRef.current);
+    locateTimerRef.current = window.setTimeout(() => {
+      if (locateTickRef.current === tick) setLocateId(null);
+    }, LOCATE_SETTLE_MS);
+  }, [
+    locateId,
+    locateTick,
+    loading,
+    viewMode,
+    listItems,
+    gridItems,
+    groups,
+    collapsedGroups,
+    t,
+  ]);
+
+  // Locate, step 2: drop the pending locate once the virtualizer's measured
+  // window contains the row. Until then the override is what keeps it
+  // mounted at the new scroll position. Only a measurement taken after the
+  // scroll counts: the commit that scrolled may still carry the hook's
+  // unmeasured placeholder (it reports the whole list until its layout
+  // effect measures — right after the list turns virtualized, i.e. on every
+  // locate out of a small filtered set), and dropping the override on that
+  // blanked the viewport for the frame until the real measurement landed.
+  useEffect(() => {
+    if (!locateId) return;
+    const items = viewMode === "list" ? listItems : gridItems;
+    const win = viewMode === "list" ? listWinMeasured : gridWinMeasured;
+    const idx = locateIndex(items, locateId);
+    if (idx < 0 || idx < win.first || idx >= win.last) return;
+    const scroll = locateScrollRef.current;
+    if (
+      virtualized &&
+      scroll.moved &&
+      scroll.px === latestPxRef.current?.[viewMode]
+    ) {
+      return;
+    }
+    setLocateId(null);
+  }, [locateId, viewMode, virtualized, listItems, gridItems, listWinMeasured, gridWinMeasured]);
 
   async function onSelect(id: string) {
     if (busyId || switching) return;
@@ -524,6 +748,39 @@ export function NodesPage() {
       setSwitching(false);
       setBusyId(null);
     }
+  }
+
+  /** Toolbar "locate current node": scroll the row of the node in use to
+   *  the middle of the list and flash it (see the locate effects). Asks the
+   *  backend which node that is right now — smart switch / kernel
+   *  auto-select move it without a reload — and drops the search and
+   *  favorites filters so the row is in the displayed set. */
+  async function onLocateCurrent() {
+    setError(null);
+    let id = currentId;
+    try {
+      const status = await getProxyStatus();
+      id = status.current_node_id ?? id;
+      setCurrentId(status.current_node_id ?? null);
+    } catch {
+      /* status unavailable — fall back to the last known id */
+    }
+    if (!id) {
+      setError(t("nodes.locateNone"));
+      return;
+    }
+    // Clearing the search re-queries the backend (reload): hold the locate
+    // until that has landed. The favorites filter is client-side — it lifts
+    // in the same render, no guard needed.
+    if (query !== "") {
+      setQuery("");
+      setLoading(true);
+    }
+    setShowFavoritesOnly(false);
+    const tick = locateTick + 1;
+    locateTickRef.current = tick;
+    setLocateTick(tick);
+    setLocateId(id);
   }
 
   async function onTest(kind: "real" | "ping") {
@@ -970,6 +1227,7 @@ export function NodesPage() {
                 return (
                   <div
                     key={n.id}
+                    data-node-id={n.id}
                     className={`node-list-row node-virtual-row ${active ? "row-active" : ""}`}
                     style={{
                       gridTemplateColumns: NODE_LIST_COLS,
@@ -1049,6 +1307,7 @@ export function NodesPage() {
                   role="button"
                   tabIndex={disabled ? -1 : 0}
                   aria-disabled={disabled}
+                  data-node-id={n.id}
                   className={`node-card ${active ? "active" : ""}${disabled ? " disabled" : ""}`}
                   {...nodeTip(n, t)}
                   onClick={disabled ? undefined : () => void onSelect(n.id)}
@@ -1124,7 +1383,7 @@ export function NodesPage() {
 
   return (
 
-    <div className="page nodes-page">
+    <div className="page nodes-page" ref={pageRef}>
       {customRuntime && (
         <div className="banner" role="status">
           {t("nodes.customReadOnly")}
@@ -1156,6 +1415,19 @@ export function NodesPage() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+
+          {/* Hidden in custom mode: its extracted nodes aren't the ones the
+              core selects between, so there is no "current" row to find. */}
+          {!customRuntime && (
+            <GlassButton
+              icon="⌖"
+              disabled={loading || switching}
+              onClick={() => void onLocateCurrent()}
+              title={t("nodes.locateCurrentHint")}
+            >
+              {t("nodes.locateCurrent")}
+            </GlassButton>
+          )}
 
           <GlassSeg
             value={sortMode}

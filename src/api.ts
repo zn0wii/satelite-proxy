@@ -832,6 +832,7 @@ export function createRuleSet(
   smartExclude?: string[] | null,
   chainId?: string | null,
   dnsStrategy?: RuleSetDnsStrategy | null,
+  subscriptionId?: string | null,
 ) {
   return invoke<RuleSet>("create_rule_set", {
     name,
@@ -844,6 +845,7 @@ export function createRuleSet(
     smartExclude: smartExclude ?? null,
     chainId: chainId ?? null,
     dnsStrategy: dnsStrategy ?? null,
+    subscriptionId: subscriptionId ?? null,
   });
 }
 
@@ -871,12 +873,13 @@ export function updateRuleSet(
  * `nodeIds` carries the full multi-pick selection (2+ = explicit pool). */
 export function batchSetRuleTargets(
   id: string,
-  target: "proxy" | "direct" | "block" | "node" | "smart" | "chain",
+  target: RuleTarget,
   nodeId?: string | null,
   nodeIds?: string[] | null,
   smartInclude?: string[] | null,
   smartExclude?: string[] | null,
   chainId?: string | null,
+  subscriptionId?: string | null,
 ) {
   return invoke<RuleSet>("batch_set_rule_targets", {
     id,
@@ -886,6 +889,7 @@ export function batchSetRuleTargets(
     smartInclude: smartInclude ?? null,
     smartExclude: smartExclude ?? null,
     chainId: chainId ?? null,
+    subscriptionId: subscriptionId ?? null,
   });
 }
 
@@ -938,6 +942,7 @@ export function saveRule(input: {
   smartInclude?: string[] | null;
   smartExclude?: string[] | null;
   chainId?: string | null;
+  subscriptionId?: string | null;
 }) {
   return invoke<Rule>("save_rule", {
     input: {
@@ -952,6 +957,7 @@ export function saveRule(input: {
       smart_include: input.smartInclude ?? null,
       smart_exclude: input.smartExclude ?? null,
       chain_id: input.chainId ?? null,
+      subscription_id: input.subscriptionId ?? null,
     },
   });
 }

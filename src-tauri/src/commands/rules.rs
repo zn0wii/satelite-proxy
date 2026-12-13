@@ -26,6 +26,10 @@ pub struct SaveRuleInput {
     /// Required when `target == chain`.
     #[serde(default)]
     pub chain_id: Option<String>,
+    /// Required when `target == subscription`: the subscription whose nodes
+    /// form the rule's pool.
+    #[serde(default)]
+    pub subscription_id: Option<String>,
 }
 
 /// Persisting is done; queue one globally debounced restart and return.
@@ -506,11 +510,16 @@ pub fn set_rule_set_strategy(
                     "远程规则集没有单条规则，无法转为混合策略".into(),
                 ));
             }
-            // Node/Filter carry whole-set parameters (node pin / keywords)
-            // that this command cannot accept — the batch path owns them.
-            if matches!(strategy, RuleSetStrategy::Node | RuleSetStrategy::Filter) {
+            // Node/Filter/Subscription carry whole-set parameters (node pin /
+            // keywords / subscription ref) that this command cannot accept —
+            // the batch path owns them.
+            if matches!(
+                strategy,
+                RuleSetStrategy::Node | RuleSetStrategy::Filter | RuleSetStrategy::Subscription
+            ) {
                 return Err(crate::error::AppError::Config(
-                    "指定 / 过滤策略需要节点或关键词参数，请在「批量设置路由」中修改".into(),
+                    "指定 / 过滤 / 订阅策略需要节点、关键词或订阅参数，请在「批量设置路由」中修改"
+                        .into(),
                 ));
             }
             set.strategy = strategy;
@@ -539,6 +548,8 @@ pub fn set_rule_set_strategy(
                     rule.node_name = None;
                     rule.smart_include = Vec::new();
                     rule.smart_exclude = Vec::new();
+                    rule.subscription_id = None;
+                    rule.subscription_name = None;
                 }
             }
             if !matches!(strategy, RuleSetStrategy::Chain | RuleSetStrategy::Smart) {
@@ -549,6 +560,8 @@ pub fn set_rule_set_strategy(
                 set.node_ids = Vec::new();
                 set.smart_include = Vec::new();
                 set.smart_exclude = Vec::new();
+                set.subscription_id = None;
+                set.subscription_name = None;
             }
             if let Some(dns_strategy) = strategy.recommended_dns_strategy() {
                 set.dns_strategy = dns_strategy;
@@ -581,6 +594,7 @@ pub fn batch_set_rule_targets(
     smart_include: Option<Vec<String>>,
     smart_exclude: Option<Vec<String>>,
     chain_id: Option<String>,
+    subscription_id: Option<String>,
 ) -> Result<RuleSet, String> {
     let (set, needs_restart) = state
         .with_store_mut(|store| {
@@ -592,6 +606,7 @@ pub fn batch_set_rule_targets(
                 smart_include.unwrap_or_default(),
                 smart_exclude.unwrap_or_default(),
                 chain_id,
+                subscription_id,
             )
         })
         .map_err(|e| e.to_string())?;
@@ -665,6 +680,7 @@ pub fn create_rule_set(
     smart_include: Option<Vec<String>>,
     smart_exclude: Option<Vec<String>>,
     chain_id: Option<String>,
+    subscription_id: Option<String>,
     dns_strategy: Option<RuleSetDnsStrategy>,
 ) -> Result<RuleSet, String> {
     let set = state
@@ -693,6 +709,7 @@ pub fn create_rule_set(
             let node_ids = node_ids.unwrap_or_default();
             let smart_include = smart_include.unwrap_or_default();
             let smart_exclude = smart_exclude.unwrap_or_default();
+            let subscription_id = subscription_id.filter(|v| !v.trim().is_empty());
             if let Some(url) = remote_url
                 .as_deref()
                 .map(str::trim)
@@ -720,11 +737,13 @@ pub fn create_rule_set(
                     smart_include,
                     smart_exclude,
                     chain_id,
+                    subscription_id,
                 )
             } else {
                 // Local set: an optional initial whole-set route from the
-                // new-set dialog (node/smart carry the set-level pin /
-                // keyword filters; Mixed stays an emergent per-rule state).
+                // new-set dialog (node/smart/subscription carry the set-level
+                // pin / keyword filters / subscription ref; Mixed stays an
+                // emergent per-rule state).
                 store.create_local_rule_set(
                     n,
                     target,
@@ -733,6 +752,7 @@ pub fn create_rule_set(
                     smart_include,
                     smart_exclude,
                     chain_id,
+                    subscription_id,
                 )
             }
         })
@@ -1019,28 +1039,94 @@ pub fn save_rule(
                 (None, None)
             };
 
-            let (smart_include, smart_exclude) = if matches!(effective_target, RuleTarget::Smart) {
+            // Subscription pools pin a profile that carries nodes (name
+            // snapshotted for the stale UI). Enabled or not is the user's
+            // call: a disabled subscription yields an empty pool, which the
+            // generators route through the main proxy group. Resolved before
+            // the keyword filters — those narrow this subscription's nodes.
+            let mut subscription_enabled = false;
+            let (subscription_id, subscription_name) =
+                if matches!(effective_target, RuleTarget::Subscription) {
+                    let sid = input
+                        .subscription_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            crate::error::AppError::Config("订阅池出口需要选择一个订阅".into())
+                        })?;
+                    let sub = store
+                        .subscriptions
+                        .iter()
+                        .find(|sub| sub.id == sid)
+                        .ok_or_else(|| {
+                            crate::error::AppError::Config("指定的订阅不存在，请重新选择".into())
+                        })?;
+                    if !sub.source.contributes_nodes() {
+                        return Err(crate::error::AppError::Config(
+                            "自定义配置没有节点，不能作为订阅池".into(),
+                        ));
+                    }
+                    subscription_enabled = sub.enabled;
+                    (Some(sid.to_string()), Some(sub.name.clone()))
+                } else {
+                    (None, None)
+                };
+
+            let (smart_include, smart_exclude) = if matches!(
+                effective_target,
+                RuleTarget::Smart | RuleTarget::Subscription
+            ) {
                 let include =
                     Rule::normalize_keywords(input.smart_include.as_deref().unwrap_or(&[]));
                 let exclude =
                     Rule::normalize_keywords(input.smart_exclude.as_deref().unwrap_or(&[]));
+                let label = if matches!(effective_target, RuleTarget::Smart) {
+                    "智能模式"
+                } else {
+                    "订阅池"
+                };
                 let overlap = crate::domain::keyword_list_overlap(&include, &exclude);
                 if !overlap.is_empty() {
                     return Err(crate::error::AppError::Config(format!(
-                        "智能模式：关键字不能同时出现在白名单与黑名单中：{}",
+                        "{label}：关键字不能同时出现在白名单与黑名单中：{}",
                         overlap.join("、")
                     )));
                 }
-                let match_count = store
-                    .enabled_nodes()
-                    .iter()
-                    .filter(|n| crate::domain::name_matches_keywords(&n.name, &include, &exclude))
-                    .count();
-                if match_count == 0 {
-                    return Err(crate::error::AppError::Config(
-                        "智能模式：当前没有符合关键字条件的节点，请调整白名单/黑名单或先导入订阅"
-                            .into(),
-                    ));
+                // A pure subscription pool (no keywords) saves as-is: an empty
+                // pool is a valid, user-visible state (subscription disabled,
+                // no node for this core). A keyword-narrowed one is judged
+                // over the subscription's own nodes — and only while that
+                // subscription is enabled, since a disabled one contributes
+                // no nodes and there is nothing to judge.
+                let narrowed = !include.is_empty() || !exclude.is_empty();
+                let judge = match &subscription_id {
+                    Some(_) => narrowed && subscription_enabled,
+                    None => true,
+                };
+                if judge {
+                    let owned = store.enabled_node_subscriptions();
+                    let match_count = store
+                        .enabled_nodes()
+                        .iter()
+                        .filter(|n| match &subscription_id {
+                            Some(sid) => owned.get(&n.id) == Some(sid),
+                            None => true,
+                        })
+                        .filter(|n| {
+                            crate::domain::name_matches_keywords(&n.name, &include, &exclude)
+                        })
+                        .count();
+                    if match_count == 0 {
+                        return Err(crate::error::AppError::Config(
+                            if subscription_id.is_some() {
+                                "订阅池：该订阅下没有符合白名单/黑名单的节点，请调整关键词".into()
+                            } else {
+                                "智能模式：当前没有符合关键字条件的节点，请调整白名单/黑名单或先导入订阅"
+                                    .into()
+                            },
+                        ));
+                    }
                 }
                 (include, exclude)
             } else {
@@ -1077,6 +1163,8 @@ pub fn save_rule(
                     r.smart_exclude = smart_exclude;
                     r.chain_id = chain_id;
                     r.chain_name = chain_name;
+                    r.subscription_id = subscription_id;
+                    r.subscription_name = subscription_name;
                     if let Some(en) = input.enabled {
                         r.enabled = en;
                     }
@@ -1090,6 +1178,8 @@ pub fn save_rule(
                     r.smart_exclude = smart_exclude;
                     r.chain_id = chain_id;
                     r.chain_name = chain_name;
+                    r.subscription_id = subscription_id;
+                    r.subscription_name = subscription_name;
                     if let Some(en) = input.enabled {
                         r.enabled = en;
                     }
@@ -1103,7 +1193,12 @@ pub fn save_rule(
                 r.smart_exclude = smart_exclude;
                 r.chain_id = chain_id;
                 r.chain_name = chain_name;
-                if matches!(input.target, RuleTarget::Smart | RuleTarget::Chain) {
+                r.subscription_id = subscription_id;
+                r.subscription_name = subscription_name;
+                if matches!(
+                    input.target,
+                    RuleTarget::Smart | RuleTarget::Chain | RuleTarget::Subscription
+                ) {
                     r.id = Rule::compute_id(
                         r.rule_type,
                         &r.payload,
@@ -1112,6 +1207,7 @@ pub fn save_rule(
                         &r.smart_include,
                         &r.smart_exclude,
                         r.chain_id.as_deref(),
+                        r.subscription_id.as_deref(),
                     );
                 }
                 if let Some(en) = input.enabled {
@@ -1138,8 +1234,11 @@ pub fn save_rule(
     if needs_restart {
         apply_running(&app);
     }
-    // Best-effort: pick best node for new/updated smart rule after core restarts.
-    if matches!(rule.target, RuleTarget::Smart) && rule.enabled {
+    // Best-effort: pick the best node for a new/updated per-rule pool after
+    // core restarts. Rules of a whole-set pool set (Filter / Subscription
+    // strategy) route through the set-level group, which the smart-switch tick
+    // maintains on its own — there is nothing per-rule to refresh there.
+    if rule.target.is_pool() && rule.enabled && rule_owns_its_pool(&state, &rule) {
         let r = rule.clone();
         let app2 = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -1154,6 +1253,22 @@ pub fn save_rule(
         });
     }
     Ok(rule)
+}
+
+/// Whether a pool-target rule owns its pool (`smart-<rule id>`) instead of
+/// following its set's whole-set pool: true inside Mixed sets only.
+fn rule_owns_its_pool(state: &AppState, rule: &Rule) -> bool {
+    rule_set_id_of(state, rule)
+        .and_then(|id| {
+            state
+                .with_store(|store| {
+                    Ok(store
+                        .get_rule_set(&id)
+                        .is_some_and(|set| set.strategy == RuleSetStrategy::Smart))
+                })
+                .ok()
+        })
+        .unwrap_or(false)
 }
 
 fn rule_set_id_of(state: &AppState, rule: &Rule) -> Option<String> {

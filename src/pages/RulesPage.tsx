@@ -21,6 +21,7 @@ import {
   listPools,
   listRemoteRuleItems,
   listRuleSets,
+  listSubscriptions,
   peekSettings,
   removeRule,
   refreshRemoteRuleSet,
@@ -56,9 +57,15 @@ import type {
   RemoteRulePage,
   RuleTarget,
   RuleType,
+  SubscriptionView,
 } from "../types";
 
 type RouteFinal = "proxy" | "direct" | "block";
+
+/** Whole-set route picks of the new-set dialog. RuleSetStrategy's "filter"
+ *  rides on RuleTarget's "smart" (same concept, different literal — see
+ *  strategyLabel); the other literals match their RuleTarget. */
+type SetRoutePick = "proxy" | "direct" | "block" | "node" | "filter" | "chain" | "subscription";
 
 /** Decide the rule-row ⋮ menu direction at open time from real geometry:
  *  open downward only while the room below the trigger — bounded by the
@@ -270,9 +277,11 @@ export function RulesPage({ embedded = false }: Props) {
   const [smartInclude, setSmartInclude] = useState("");
   const [smartExclude, setSmartExclude] = useState("");
   const [chainId, setChainId] = useState<string>("");
+  const [subscriptionId, setSubscriptionId] = useState<string>("");
   const [chains, setChains] = useState<ProxyChain[]>([]);
   const [nodes, setNodes] = useState<ProxyNode[]>([]);
   const [pools, setPools] = useState<NodePool[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([]);
   const [enabled, setEnabled] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -281,14 +290,13 @@ export function RulesPage({ embedded = false }: Props) {
   const [newSetName, setNewSetName] = useState(t("rules.setNamePh"));
   const [newSetKind, setNewSetKind] = useState<"local" | "remote">("local");
   const [newSetUrl, setNewSetUrl] = useState("");
-  const [newSetTarget, setNewSetTarget] = useState<
-    "proxy" | "direct" | "block" | "node" | "filter" | "chain"
-  >("proxy");
+  const [newSetTarget, setNewSetTarget] = useState<SetRoutePick>("proxy");
   const [newSetNodeIds, setNewSetNodeIds] = useState<string[]>([]);
-  const [newSetNodeQuery, setNewSetNodeQuery] = useState("");
+  const [newSetNodeQuery, setNewSetNodeQuery] = useState<string>("");
   const [newSetSmartInclude, setNewSetSmartInclude] = useState("");
   const [newSetSmartExclude, setNewSetSmartExclude] = useState("");
   const [newSetChainId, setNewSetChainId] = useState("");
+  const [newSetSubscriptionId, setNewSetSubscriptionId] = useState("");
   const [newSetUpdateInterval, setNewSetUpdateInterval] = useState<
     "disabled" | "1h" | "12h" | "24h"
   >("disabled");
@@ -318,6 +326,7 @@ export function RulesPage({ embedded = false }: Props) {
   const [editSetSmartExclude, setEditSetSmartExclude] = useState("");
   const [editSetChainId, setEditSetChainId] = useState("");
   const [editSetChainQuery, setEditSetChainQuery] = useState("");
+  const [editSetSubscriptionId, setEditSetSubscriptionId] = useState("");
   const [editSetBusy, setEditSetBusy] = useState(false);
   /** Row ⋮ menu open for this rule id */
   const [menuRuleId, setMenuRuleId] = useState<string | null>(null);
@@ -434,6 +443,8 @@ export function RulesPage({ embedded = false }: Props) {
     // chain list and chain-target rules flash/permanently render as "stale"
     // until some editor modal happens to call ensureChainsLoaded().
     void ensureChainsLoaded();
+    // Same for subscriptions: subscription-pool sets would flash as "stale".
+    void ensureSubscriptionsLoaded();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -548,6 +559,7 @@ export function RulesPage({ embedded = false }: Props) {
         ruleTypeLabel(r.type).toLowerCase().includes(q) ||
         r.target.toLowerCase().includes(q) ||
         (r.node_name ?? "").toLowerCase().includes(q) ||
+        (r.subscription_name ?? "").toLowerCase().includes(q) ||
         (r.smart_include ?? []).some((k) => k.toLowerCase().includes(q)) ||
         (r.smart_exclude ?? []).some((k) => k.toLowerCase().includes(q)),
     );
@@ -564,6 +576,26 @@ export function RulesPage({ embedded = false }: Props) {
     for (const c of chains) m.set(c.id, c);
     return m;
   }, [chains]);
+
+  const subscriptionById = useMemo(() => {
+    const m = new Map<string, SubscriptionView>();
+    for (const s of subscriptions) m.set(s.id, s);
+    return m;
+  }, [subscriptions]);
+
+  /** Profiles that feed nodes into the config — the only ones a
+   *  subscription pool can draw from (custom configs carry no nodes). */
+  const nodeSubscriptions = useMemo(
+    () => subscriptions.filter((s) => s.source_kind !== "custom"),
+    [subscriptions],
+  );
+
+  /** Nodes of one subscription that are in the running config — the exact
+   *  member set of its pool (`listAllNodes` already limits itself to enabled
+   *  subscriptions the current core can serve). */
+  function countSubscriptionNodes(id: string): number {
+    return id ? nodes.filter((n) => n.subscription_id === id).length : 0;
+  }
 
   const filteredNodes = useMemo(() => {
     const q = nodeQuery.trim().toLowerCase();
@@ -655,7 +687,9 @@ export function RulesPage({ embedded = false }: Props) {
     return na.length === nb.length && na.every((x, i) => x === nb[i]);
   }
 
-  /** Keywords present in both the whitelist and the blacklist (conflict). */
+  /** Keywords present in both the whitelist and the blacklist (conflict).
+   *  Computed for keyword pools and for the compound route (subscription +
+   *  keyword narrowing) alike. */
   function keywordOverlap(include: string[], exclude: string[]): string[] {
     const out: string[] = [];
     for (const a of include) {
@@ -669,7 +703,7 @@ export function RulesPage({ embedded = false }: Props) {
 
   const newSetKeywordOverlap = useMemo(
     () =>
-      newSetTarget === "filter"
+      newSetTarget === "filter" || newSetTarget === "subscription"
         ? keywordOverlap(parseKeywords(newSetSmartInclude), parseKeywords(newSetSmartExclude))
         : [],
     [newSetTarget, newSetSmartInclude, newSetSmartExclude],
@@ -677,7 +711,7 @@ export function RulesPage({ embedded = false }: Props) {
 
   const editSetKeywordOverlap = useMemo(
     () =>
-      editSetRouteTarget === "smart"
+      editSetRouteTarget === "smart" || editSetRouteTarget === "subscription"
         ? keywordOverlap(parseKeywords(editSetSmartInclude), parseKeywords(editSetSmartExclude))
         : [],
     [editSetRouteTarget, editSetSmartInclude, editSetSmartExclude],
@@ -685,7 +719,7 @@ export function RulesPage({ embedded = false }: Props) {
 
   const smartKeywordOverlap = useMemo(
     () =>
-      target === "smart"
+      target === "smart" || target === "subscription"
         ? keywordOverlap(parseKeywords(smartInclude), parseKeywords(smartExclude))
         : [],
     [target, smartInclude, smartExclude],
@@ -760,6 +794,68 @@ export function RulesPage({ embedded = false }: Props) {
         : 0,
     [editSetRouteTarget, editSetSmartInclude, editSetSmartExclude, nodes],
   );
+
+  /** Nodes left in one subscription after the keyword filters — the exact
+   *  member set of a compound (subscription + whitelist) pool. `null` while
+   *  no subscription is picked or no keyword is given (then the subscription
+   *  picker's own count already says everything). */
+  function countSubscriptionKeywordMatches(
+    subscriptionId: string,
+    include: string[],
+    exclude: string[],
+  ): number | null {
+    if (!subscriptionId || (include.length === 0 && exclude.length === 0)) return null;
+    return countKeywordMatches(
+      nodes.filter((n) => n.subscription_id === subscriptionId),
+      include,
+      exclude,
+    );
+  }
+
+  const smartSubscriptionMatchCount = useMemo(
+    () =>
+      target === "subscription"
+        ? countSubscriptionKeywordMatches(
+            subscriptionId,
+            parseKeywords(smartInclude),
+            parseKeywords(smartExclude),
+          )
+        : null,
+    [target, subscriptionId, smartInclude, smartExclude, nodes],
+  );
+
+  const newSetSubscriptionMatchCount = useMemo(
+    () =>
+      newSetTarget === "subscription"
+        ? countSubscriptionKeywordMatches(
+            newSetSubscriptionId,
+            parseKeywords(newSetSmartInclude),
+            parseKeywords(newSetSmartExclude),
+          )
+        : null,
+    [newSetTarget, newSetSubscriptionId, newSetSmartInclude, newSetSmartExclude, nodes],
+  );
+
+  const editSetSubscriptionMatchCount = useMemo(
+    () =>
+      editSetRouteTarget === "subscription"
+        ? countSubscriptionKeywordMatches(
+            editSetSubscriptionId,
+            parseKeywords(editSetSmartInclude),
+            parseKeywords(editSetSmartExclude),
+          )
+        : null,
+    [editSetRouteTarget, editSetSubscriptionId, editSetSmartInclude, editSetSmartExclude, nodes],
+  );
+
+  /** Compact keyword summary of a pool — `+a -b`, the same shorthand the
+   *  per-rule pills use. Empty when the pool carries no keyword. */
+  function keywordSummary(include?: string[] | null, exclude?: string[] | null): string {
+    return [
+      ...(include ?? []).filter(Boolean).map((k) => `+${k}`),
+      ...(exclude ?? []).filter(Boolean).map((k) => `-${k}`),
+    ].join(" ");
+  }
 
   /** Human labels for the selected chain's hops (node / pool names), shown as
    *  a route stepper under the chain picker. */
@@ -859,6 +955,7 @@ export function RulesPage({ embedded = false }: Props) {
       { value: "node", label: t("rules.targetNode") },
       { value: "smart", label: t("rules.targetSmart") },
       { value: "chain", label: t("rules.targetChain") },
+      { value: "subscription", label: t("rules.targetSubscription") },
     ],
     [t],
   );
@@ -902,9 +999,11 @@ export function RulesPage({ embedded = false }: Props) {
             ? t("rules.strategyNode")
             : s === "filter"
               ? t("rules.strategyFilter")
-              : s === "chain"
-                ? t("rules.targetChain")
-                : t("rules.strategySmart");
+              : s === "subscription"
+                ? t("rules.strategySubscription")
+                : s === "chain"
+                  ? t("rules.targetChain")
+                  : t("rules.strategySmart");
   }
 
   /** Whether editSetRouteTarget-and-friends actually differ from the set's
@@ -915,22 +1014,28 @@ export function RulesPage({ embedded = false }: Props) {
     const currentAsTarget =
       s.strategy === "smart" ? "mixed" : s.strategy === "filter" ? "smart" : s.strategy;
     if (editSetRouteTarget !== currentAsTarget) return false;
+    const sameSet = (a: string[], b: string[]) => {
+      const na = [...new Set(a.map((x) => x.toLowerCase()))].sort();
+      const nb = [...new Set(b.map((x) => x.toLowerCase()))].sort();
+      return na.length === nb.length && na.every((x, i) => x === nb[i]);
+    };
     switch (editSetRouteTarget) {
       case "node":
         return sameIdSet(editSetNodeIds, setNodeSelection(s));
-      case "smart": {
-        const sameSet = (a: string[], b: string[]) => {
-          const na = [...new Set(a.map((x) => x.toLowerCase()))].sort();
-          const nb = [...new Set(b.map((x) => x.toLowerCase()))].sort();
-          return na.length === nb.length && na.every((x, i) => x === nb[i]);
-        };
+      case "smart":
         return (
           sameSet(parseKeywords(editSetSmartInclude), s.smart_include ?? []) &&
           sameSet(parseKeywords(editSetSmartExclude), s.smart_exclude ?? [])
         );
-      }
       case "chain":
         return editSetChainId === (s.chain_id ?? "");
+      case "subscription":
+        // Subscription and its optional keyword narrowing both have to match.
+        return (
+          editSetSubscriptionId === (s.subscription_id ?? "") &&
+          sameSet(parseKeywords(editSetSmartInclude), s.smart_include ?? []) &&
+          sameSet(parseKeywords(editSetSmartExclude), s.smart_exclude ?? [])
+        );
       default:
         return true;
     }
@@ -965,18 +1070,21 @@ export function RulesPage({ embedded = false }: Props) {
   /** Mirrors the backend's `RuleSetStrategy::recommended_dns_strategy` so the
    *  new-set dialog can preview the default before creation. `null` for
    *  Block, which has no editable DNS policy (always DNS reject). */
-  function recommendedDnsStrategy(
-    target: "proxy" | "direct" | "block" | "node" | "filter" | "chain",
-  ): RuleSetDnsStrategy | null {
+  function recommendedDnsStrategy(target: SetRoutePick): RuleSetDnsStrategy | null {
     return target === "direct" ? "local" : target === "block" ? null : "remote";
   }
 
   /** Per-rule target valid under the current set: advanced sets (mixed /
-   *  node / filter) allow the advanced targets — the whole-set pin or
-   *  keywords fill in any per-rule blanks at build time; plain sets are
-   *  limited to proxy/direct/block. */
+   *  node / filter / subscription) allow the advanced targets — the
+   *  whole-set pin, keywords or subscription fill in any per-rule blanks at
+   *  build time; plain sets are limited to proxy/direct/block. */
   function clampTargetForSet(target: RuleTarget): RuleTarget {
-    if (viewSet?.strategy === "smart" || viewSet?.strategy === "node" || viewSet?.strategy === "filter") {
+    if (
+      viewSet?.strategy === "smart" ||
+      viewSet?.strategy === "node" ||
+      viewSet?.strategy === "filter" ||
+      viewSet?.strategy === "subscription"
+    ) {
       return target;
     }
     return target === "proxy" || target === "direct" || target === "block"
@@ -985,14 +1093,16 @@ export function RulesPage({ embedded = false }: Props) {
   }
 
   /** Per-rule editor options under the current set: mixed sets unlock every
-   *  target; node / filter sets add their own follow-the-set target to the
-   *  plain trio; plain sets stay at proxy/direct/block. */
+   *  target; node / filter / subscription sets add their own
+   *  follow-the-set target to the plain trio; plain sets stay at
+   *  proxy/direct/block. */
   const editorTargetOpts: { value: RuleTarget; label: string }[] = useMemo(() => {
     const base = targetOpts.slice(0, 3);
     const s = viewSet?.strategy;
     if (s === "smart") return targetOpts;
     if (s === "node") return [...base, targetOpts[3]];
     if (s === "filter") return [...base, targetOpts[4]];
+    if (s === "subscription") return [...base, targetOpts[6]];
     return base;
   }, [viewSet?.strategy, targetOpts]);
 
@@ -1018,6 +1128,34 @@ export function RulesPage({ embedded = false }: Props) {
       const was = r.chain_name?.trim() || id || "—";
       return {
         text: t("rules.chainStaleLabel", { name: was }),
+        stale: true,
+        cls: "target-stale",
+      };
+    }
+    if (r.target === "subscription") {
+      const id = r.subscription_id ?? "";
+      const live = id ? subscriptionById.get(id) : undefined;
+      if (live) {
+        // A compound rule (subscription + keywords) shows its narrowing the
+        // same way a keyword pool does.
+        const parts = [t("rules.subscriptionLabel", { name: live.name })];
+        const inc = (r.smart_include ?? []).filter(Boolean);
+        const exc = (r.smart_exclude ?? []).filter(Boolean);
+        if (inc.length) {
+          parts.push(t("rules.smartLabelInc", { k: inc.join("/") }));
+        }
+        if (exc.length) {
+          parts.push(t("rules.smartLabelExc", { k: exc.join("/") }));
+        }
+        return {
+          text: parts.join(" · "),
+          stale: false,
+          cls: "target-subscription",
+        };
+      }
+      const was = r.subscription_name?.trim() || id || "—";
+      return {
+        text: t("rules.subscriptionStaleLabel", { name: was }),
         stale: true,
         cls: "target-stale",
       };
@@ -1064,6 +1202,16 @@ export function RulesPage({ embedded = false }: Props) {
     }
   }
 
+  /** Subscriptions, for the subscription-pool pickers and the stale check. */
+  async function ensureSubscriptionsLoaded() {
+    try {
+      const list = await listSubscriptions();
+      setSubscriptions(list);
+    } catch {
+      setSubscriptions([]);
+    }
+  }
+
   /** Node pools, for resolving chain-hop labels in the edit-set modal. */
   async function ensurePoolsLoaded() {
     try {
@@ -1086,10 +1234,12 @@ export function RulesPage({ embedded = false }: Props) {
     setSmartInclude("");
     setSmartExclude("");
     setChainId("");
+    setSubscriptionId(viewSet?.strategy === "subscription" ? (viewSet.subscription_id ?? "") : "");
     setEnabled(true);
     setEditOpen(true);
     void ensureNodesLoaded();
     void ensureChainsLoaded();
+    void ensureSubscriptionsLoaded();
   }
 
   function openEdit(r: Rule) {
@@ -1102,10 +1252,12 @@ export function RulesPage({ embedded = false }: Props) {
     setSmartInclude((r.smart_include ?? []).join(" "));
     setSmartExclude((r.smart_exclude ?? []).join(" "));
     setChainId(r.chain_id ?? "");
+    setSubscriptionId(r.subscription_id ?? "");
     setEnabled(r.enabled);
     setEditOpen(true);
     void ensureNodesLoaded();
     void ensureChainsLoaded();
+    void ensureSubscriptionsLoaded();
   }
 
   /** Save (button-only — the form itself never submits). One textarea entry
@@ -1124,7 +1276,10 @@ export function RulesPage({ embedded = false }: Props) {
       setError(t("rules.needNode"));
       return;
     }
-    if (effectiveTarget === "smart" && smartKeywordOverlap.length > 0) {
+    if (
+      (effectiveTarget === "smart" || effectiveTarget === "subscription") &&
+      smartKeywordOverlap.length > 0
+    ) {
       setError(
         t("rules.smartKeywordConflict", { k: smartKeywordOverlap.join("、") }),
       );
@@ -1132,6 +1287,10 @@ export function RulesPage({ embedded = false }: Props) {
     }
     if (effectiveTarget === "chain" && !chainId.trim()) {
       setError(t("rules.needChain"));
+      return;
+    }
+    if (effectiveTarget === "subscription" && !subscriptionId.trim()) {
+      setError(t("rules.needSubscription"));
       return;
     }
     // Order-preserving dedupe + per-type normalization (bare IPs → CIDR).
@@ -1142,6 +1301,9 @@ export function RulesPage({ embedded = false }: Props) {
           : payloadEntries,
       ),
     ];
+    // Keywords are the pool itself for `smart` and an optional narrowing for
+    // `subscription` (the compound route).
+    const withKeywords = effectiveTarget === "smart" || effectiveTarget === "subscription";
     setBusy(true);
     setError(null);
     try {
@@ -1155,9 +1317,10 @@ export function RulesPage({ embedded = false }: Props) {
           ord: editRule?.ord ?? null,
           enabled,
           nodeId: effectiveTarget === "node" ? pinNodeId : null,
-          smartInclude: effectiveTarget === "smart" ? parseKeywords(smartInclude) : null,
-          smartExclude: effectiveTarget === "smart" ? parseKeywords(smartExclude) : null,
+          smartInclude: withKeywords ? parseKeywords(smartInclude) : null,
+          smartExclude: withKeywords ? parseKeywords(smartExclude) : null,
           chainId: effectiveTarget === "chain" ? chainId : null,
+          subscriptionId: effectiveTarget === "subscription" ? subscriptionId : null,
         });
       }
       setEditOpen(false);
@@ -1256,6 +1419,7 @@ export function RulesPage({ embedded = false }: Props) {
     setNewSetSmartInclude("");
     setNewSetSmartExclude("");
     setNewSetChainId("");
+    setNewSetSubscriptionId("");
     setNewSetUpdateInterval("disabled");
     setNewSetDnsStrategy(recommendedDnsStrategy("proxy") ?? "remote");
     setNewSetDnsTouched(false);
@@ -1263,6 +1427,143 @@ export function RulesPage({ embedded = false }: Props) {
     setError(null);
     void ensureNodesLoaded();
     void ensureChainsLoaded();
+    void ensureSubscriptionsLoaded();
+  }
+
+  /** Subscription picker shared by the route dialogs: the node-carrying
+   *  profiles (disabled ones flagged), then the picked pool's size — in red
+   *  when it is empty, since an empty pool routes through PROXY — or the
+   *  stale / not-enabled note. `staleName` is the stored name snapshot shown
+   *  when the picked id no longer resolves. */
+  function renderSubscriptionPicker(
+    value: string,
+    onChange: (id: string) => void,
+    staleName?: string | null,
+  ) {
+    const picked = value ? subscriptionById.get(value) : undefined;
+    const count = countSubscriptionNodes(value);
+    return (
+      <div className="field rule-chain-pick">
+        <span>{t("rules.pickSubscription")}</span>
+        {nodeSubscriptions.length === 0 ? (
+          <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+            {t("rules.noSubscriptions")}
+          </p>
+        ) : (
+          <SolidSelect
+            value={value}
+            onChange={onChange}
+            aria-label={t("rules.pickSubscription")}
+            options={[
+              { value: "", label: t("rules.needSubscription") },
+              ...(value && !picked
+                ? [
+                    {
+                      value,
+                      label: t("rules.subscriptionStaleLabel", {
+                        name: staleName?.trim() || value,
+                      }),
+                    },
+                  ]
+                : []),
+              ...nodeSubscriptions.map((s) => ({
+                value: s.id,
+                label: s.enabled
+                  ? s.name
+                  : `${s.name} · ${t("rules.subscriptionDisabledTag")}`,
+              })),
+            ]}
+          />
+        )}
+        {value && !picked && (
+          <p className="banner error" style={{ margin: "8px 0 0" }}>
+            {t("rules.subscriptionStaleHint")}
+          </p>
+        )}
+        {picked && !picked.enabled && (
+          <p className="banner guide" style={{ margin: "8px 0 0", fontSize: 12 }}>
+            {t("rules.subscriptionDisabledHint")}
+          </p>
+        )}
+        {picked && picked.enabled && (
+          <p
+            className="muted"
+            style={{
+              margin: 0,
+              fontSize: 12,
+              color: count === 0 ? "var(--danger, #e55)" : undefined,
+            }}
+          >
+            {t("rules.subscriptionMatchCount", { n: count })}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  /** Optional keyword narrowing of a subscription route — the compound rule
+   *  (subscription + whitelist/blacklist). Same inputs and semantics as the
+   *  keyword pool, applied inside the picked subscription only. `matchCount`
+   *  is `null` while there is nothing to narrow (no subscription picked or no
+   *  keyword typed); the subscription picker's own count covers that case. */
+  function renderSubscriptionKeywords(args: {
+    include: string;
+    exclude: string;
+    onInclude: (value: string) => void;
+    onExclude: (value: string) => void;
+    overlap: string[];
+    matchCount: number | null;
+    sideBySide?: boolean;
+  }) {
+    const { include, exclude, onInclude, onExclude, overlap, matchCount, sideBySide } = args;
+    const fields = [
+      <label className="field" key="inc" style={sideBySide ? undefined : { marginBottom: 8 }}>
+        <span>{t("rules.smartInclude")}</span>
+        <input
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          value={include}
+          onChange={(e) => onInclude(e.target.value)}
+          placeholder={t("rules.smartIncludePh")}
+        />
+      </label>,
+      <label className="field" key="exc">
+        <span>{t("rules.smartExclude")}</span>
+        <input
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          value={exclude}
+          onChange={(e) => onExclude(e.target.value)}
+          placeholder={t("rules.smartExcludePh")}
+        />
+      </label>,
+    ];
+    return (
+      <div className="field rule-smart-filters">
+        <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>
+          {t("rules.subscriptionKeywordsHint")}
+        </p>
+        {sideBySide ? <div className="edit-set-smart-row">{fields}</div> : fields}
+        {overlap.length > 0 ? (
+          <p className="banner error" style={{ margin: 0, fontSize: 12 }}>
+            {t("rules.smartKeywordConflict", { k: overlap.join("、") })}
+          </p>
+        ) : matchCount !== null ? (
+          <p
+            className="muted"
+            style={{
+              margin: 0,
+              fontSize: 12,
+              color: matchCount === 0 ? "var(--danger, #e55)" : undefined,
+            }}
+          >
+            {t("rules.subscriptionFilteredMatchCount", { n: matchCount })}
+          </p>
+        ) : null}
+      </div>
+    );
   }
 
   async function onCreateSet(e: FormEvent) {
@@ -1278,6 +1579,10 @@ export function RulesPage({ embedded = false }: Props) {
     }
     if (newSetTarget === "chain" && !newSetChainId.trim()) {
       setError(t("rules.needChain"));
+      return;
+    }
+    if (newSetTarget === "subscription" && !newSetSubscriptionId.trim()) {
+      setError(t("rules.needSubscription"));
       return;
     }
     if (newSetKeywordOverlap.length > 0) {
@@ -1302,10 +1607,15 @@ export function RulesPage({ embedded = false }: Props) {
         newSetKind === "remote" ? newSetUpdateInterval : null,
         newSetTarget === "node" ? (newSetNodeIds[0] ?? null) : null,
         newSetTarget === "node" ? newSetNodeIds : null,
-        newSetTarget === "filter" ? parseKeywords(newSetSmartInclude) : null,
-        newSetTarget === "filter" ? parseKeywords(newSetSmartExclude) : null,
+        newSetTarget === "filter" || newSetTarget === "subscription"
+          ? parseKeywords(newSetSmartInclude)
+          : null,
+        newSetTarget === "filter" || newSetTarget === "subscription"
+          ? parseKeywords(newSetSmartExclude)
+          : null,
         newSetTarget === "chain" ? newSetChainId : null,
         newSetTarget === "block" ? null : newSetDnsStrategy,
+        newSetTarget === "subscription" ? newSetSubscriptionId : null,
       );
       const list = await listRuleSets();
       setSets(list);
@@ -1385,9 +1695,11 @@ export function RulesPage({ embedded = false }: Props) {
     setEditSetSmartExclude((target.smart_exclude ?? []).join(" "));
     setEditSetChainId(target.chain_id ?? "");
     setEditSetChainQuery("");
+    setEditSetSubscriptionId(target.subscription_id ?? "");
     void ensureNodesLoaded();
     void ensureChainsLoaded();
     void ensurePoolsLoaded();
+    void ensureSubscriptionsLoaded();
   }
 
   async function onEditSet(e: FormEvent) {
@@ -1405,6 +1717,10 @@ export function RulesPage({ embedded = false }: Props) {
     }
     if (editSetRouteTarget === "chain" && !editSetChainId.trim()) {
       setError(t("rules.needChain"));
+      return;
+    }
+    if (editSetRouteTarget === "subscription" && !editSetSubscriptionId.trim()) {
+      setError(t("rules.needSubscription"));
       return;
     }
     const id = editSetTarget.id;
@@ -1436,9 +1752,14 @@ export function RulesPage({ embedded = false }: Props) {
           editSetRouteTarget,
           editSetRouteTarget === "node" ? (editSetNodeIds[0] ?? null) : null,
           editSetRouteTarget === "node" ? editSetNodeIds : null,
-          editSetRouteTarget === "smart" ? parseKeywords(editSetSmartInclude) : null,
-          editSetRouteTarget === "smart" ? parseKeywords(editSetSmartExclude) : null,
+          editSetRouteTarget === "smart" || editSetRouteTarget === "subscription"
+            ? parseKeywords(editSetSmartInclude)
+            : null,
+          editSetRouteTarget === "smart" || editSetRouteTarget === "subscription"
+            ? parseKeywords(editSetSmartExclude)
+            : null,
           editSetRouteTarget === "chain" ? editSetChainId : null,
+          editSetRouteTarget === "subscription" ? editSetSubscriptionId : null,
         );
       }
       await Promise.all([
@@ -1467,27 +1788,40 @@ export function RulesPage({ embedded = false }: Props) {
     }
   }
 
-  /** ⋮ menu quick action: plain route flip or chain pick. Re-applies (and
-   *  restarts) only when the choice actually differs from the current route. */
+  /** ⋮ menu quick action: plain route flip, chain pick or subscription pick.
+   *  Re-applies (and restarts) only when the choice differs from the current
+   *  route. Re-pointing an already compound pool (subscription + keywords) to
+   *  another subscription keeps its keyword narrowing; from any other route
+   *  the pick is a plain subscription pool. */
   async function onQuickRoute(
     s: RuleSetSummary,
-    target: "proxy" | "direct" | "block" | "chain",
+    target: "proxy" | "direct" | "block" | "chain" | "subscription",
     chainId?: string,
+    subscriptionId?: string,
   ) {
     if (target === "chain") {
       if (!chainId || (s.strategy === "chain" && s.chain_id === chainId)) return;
+    } else if (target === "subscription") {
+      if (
+        !subscriptionId ||
+        (s.strategy === "subscription" && s.subscription_id === subscriptionId)
+      ) {
+        return;
+      }
     } else if (s.strategy === target) {
       return;
     }
     try {
+      const keepsKeywords = target === "subscription" && s.strategy === "subscription";
       await batchSetRuleTargets(
         s.id,
         target,
         null,
         null,
-        null,
-        null,
+        keepsKeywords ? (s.smart_include ?? null) : null,
+        keepsKeywords ? (s.smart_exclude ?? null) : null,
         target === "chain" ? chainId : null,
+        target === "subscription" ? subscriptionId : null,
       );
       await reloadSets();
       if (viewSetId === s.id) await reloadRules(s.id);
@@ -1719,6 +2053,8 @@ export function RulesPage({ embedded = false }: Props) {
                   setMenuSetId((id) => (id === s.id ? null : s.id));
                   // Chain flyout in the route submenu needs the chain list.
                   void ensureChainsLoaded();
+                  // Subscription flyout likewise.
+                  void ensureSubscriptionsLoaded();
                 }}
               >
                 ⋮
@@ -1825,6 +2161,44 @@ export function RulesPage({ embedded = false }: Props) {
                           )}
                         </div>
                       </div>
+                      <div className="rule-menu-subhost" role="none">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          aria-haspopup="menu"
+                          className="rule-menu-item rule-menu-sub-trigger"
+                        >
+                          <span className={`menu-dot${s.strategy === "subscription" ? " on" : ""}`} aria-hidden />
+                          {t("rules.targetSubscriptionShort")}
+                          <span className="rule-menu-caret" aria-hidden>›</span>
+                        </button>
+                        <div className="rule-menu-sub" role="menu">
+                          {nodeSubscriptions.length === 0 ? (
+                            <span className="rule-menu-empty">{t("rules.noSubscriptions")}</span>
+                          ) : (
+                            nodeSubscriptions.map((sub) => (
+                              <button
+                                key={sub.id}
+                                type="button"
+                                role="menuitem"
+                                className="rule-menu-item"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setMenuSetId(null);
+                                  void onQuickRoute(s, "subscription", undefined, sub.id);
+                                }}
+                              >
+                                <span
+                                  className={`menu-dot${s.strategy === "subscription" && s.subscription_id === sub.id ? " on" : ""}`}
+                                  aria-hidden
+                                />
+                                {sub.name}
+                                {!sub.enabled ? ` · ${t("rules.subscriptionDisabledTag")}` : ""}
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
                       <button
                         type="button"
                         role="menuitem"
@@ -1912,6 +2286,27 @@ export function RulesPage({ embedded = false }: Props) {
             {(s.node_ids?.length ?? 0) >= 2 && (
               <span className="ruleset-builtin-label">
                 {t("rules.nodePoolCount", { n: s.node_ids!.length })}
+              </span>
+            )}
+            {s.strategy === "subscription" && (
+              <span
+                className="ruleset-builtin-label ruleset-subscription-label"
+                title={[
+                  s.subscription_name?.trim() || t("rules.subscriptionMissing"),
+                  keywordSummary(s.smart_include, s.smart_exclude),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              >
+                {s.subscription_name?.trim() || t("rules.subscriptionMissing")}
+                {/* Compound pool (subscription + keywords): the narrowing in
+                    the same `+a -b` shorthand the per-rule pills use. */}
+                {keywordSummary(s.smart_include, s.smart_exclude) && (
+                  <span className="ruleset-subscription-keywords">
+                    {" "}
+                    {keywordSummary(s.smart_include, s.smart_exclude)}
+                  </span>
+                )}
               </span>
             )}
             {s.builtin && (
@@ -2003,6 +2398,11 @@ export function RulesPage({ embedded = false }: Props) {
                   {strategyLabel(viewSet?.strategy ?? "proxy")}
                   {(viewSet?.node_ids?.length ?? 0) >= 2 &&
                     ` · ${t("rules.nodePoolCount", { n: viewSet!.node_ids!.length })}`}
+                  {viewSet?.strategy === "subscription" &&
+                    ` · ${viewSet.subscription_name?.trim() || t("rules.subscriptionMissing")}`}
+                  {viewSet?.strategy === "subscription" &&
+                    keywordSummary(viewSet.smart_include, viewSet.smart_exclude) &&
+                    ` · ${keywordSummary(viewSet.smart_include, viewSet.smart_exclude)}`}
                 </span>
               </div>
               <div className="rules-toolbar-tail">
@@ -2234,7 +2634,9 @@ export function RulesPage({ embedded = false }: Props) {
                               className={`pill ${lab.cls}`}
                               title={
                                 lab.stale
-                                  ? t("rules.nodeStaleHint")
+                                  ? r.target === "subscription"
+                                    ? t("rules.subscriptionStaleHint")
+                                    : t("rules.nodeStaleHint")
                                   : r.target === "node"
                                     ? r.node_id ?? lab.text
                                     : lab.text
@@ -2560,6 +2962,36 @@ export function RulesPage({ embedded = false }: Props) {
                   )}
                 </div>
               )}
+              {viewSet?.strategy === "smart" && target === "subscription" && (
+                <>
+                  {renderSubscriptionPicker(
+                    subscriptionId,
+                    setSubscriptionId,
+                    editRule?.subscription_name,
+                  )}
+                  {/* Compound rule: once a subscription is picked, the
+                      keywords narrow inside it. */}
+                  {subscriptionId.trim() &&
+                    renderSubscriptionKeywords({
+                      include: smartInclude,
+                      exclude: smartExclude,
+                      onInclude: setSmartInclude,
+                      onExclude: setSmartExclude,
+                      overlap: smartKeywordOverlap,
+                      matchCount: smartSubscriptionMatchCount,
+                    })}
+                </>
+              )}
+              {viewSet?.strategy === "subscription" && target === "subscription" && (
+                <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>
+                  {t("rules.editorSubscriptionInheritHint", {
+                    name:
+                      viewSet.subscription_name?.trim() || t("rules.subscriptionMissing"),
+                  })}
+                  {keywordSummary(viewSet.smart_include, viewSet.smart_exclude) &&
+                    ` · ${keywordSummary(viewSet.smart_include, viewSet.smart_exclude)}`}
+                </p>
+              )}
               {viewSet?.strategy === "filter" && target === "smart" && (
                 <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>
                   {t("rules.editorFilterInheritHint", {
@@ -2593,7 +3025,9 @@ export function RulesPage({ embedded = false }: Props) {
                     payloadEditMulti ||
                     (viewSet?.strategy === "smart" && target === "node" && !pinNodeId.trim()) ||
                     (viewSet?.strategy === "smart" && target === "smart" &&
-                      (nodes.length === 0 || smartKeywordOverlap.length > 0))
+                      (nodes.length === 0 || smartKeywordOverlap.length > 0)) ||
+                    (viewSet?.strategy === "smart" && target === "subscription" &&
+                      (!subscriptionId.trim() || smartKeywordOverlap.length > 0))
                   }
                   onClick={() => void doSave()}
                 >
@@ -2664,27 +3098,26 @@ export function RulesPage({ embedded = false }: Props) {
                 </label>
               )}
               {/* Route choice for BOTH kinds — local and remote sets support
-                  the same five whole-set strategies (Mixed stays an emergent
+                  the same whole-set strategies (Mixed stays an emergent
                   per-rule state, not a creation choice). */}
               <label className="field">
                 <span>{t("rules.routeLabel")}</span>
-                <GlassSeg
-                  value={newSetTarget}
-                  ariaLabel={t("rules.routeStrategyAria")}
-                  onChange={(value) =>
-                    setNewSetTarget(
-                      value as "proxy" | "direct" | "block" | "node" | "filter" | "chain",
-                    )
-                  }
-                  options={[
-                    { value: "proxy", label: t("rules.targetProxy") },
-                    { value: "direct", label: t("rules.targetDirect") },
-                    { value: "block", label: t("rules.targetBlock") },
-                    { value: "node", label: t("rules.strategyNode") },
-                    { value: "filter", label: t("rules.strategyFilter") },
-                    { value: "chain", label: t("rules.targetChain") },
-                  ]}
-                />
+                <div className="rules-route-seg">
+                  <GlassSeg
+                    value={newSetTarget}
+                    ariaLabel={t("rules.routeStrategyAria")}
+                    onChange={(value) => setNewSetTarget(value as SetRoutePick)}
+                    options={[
+                      { value: "proxy", label: t("rules.targetProxy") },
+                      { value: "direct", label: t("rules.targetDirect") },
+                      { value: "block", label: t("rules.targetBlock") },
+                      { value: "node", label: t("rules.strategyNode") },
+                      { value: "filter", label: t("rules.strategyFilter") },
+                      { value: "subscription", label: t("rules.strategySubscription") },
+                      { value: "chain", label: t("rules.targetChain") },
+                    ]}
+                  />
+                </div>
               </label>
               {newSetTarget === "node" && (
                 <div className="field rule-node-pick">
@@ -2767,6 +3200,25 @@ export function RulesPage({ embedded = false }: Props) {
                   )}
                 </div>
               )}
+              {newSetTarget === "subscription" &&
+                renderSubscriptionPicker(newSetSubscriptionId, setNewSetSubscriptionId)}
+              {newSetTarget === "subscription" && (
+                <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+                  {t("rules.createSetSubscriptionHint")}
+                </p>
+              )}
+              {/* Compound rule: once a subscription is picked, the keywords
+                  narrow inside it. */}
+              {newSetTarget === "subscription" &&
+                newSetSubscriptionId.trim() &&
+                renderSubscriptionKeywords({
+                  include: newSetSmartInclude,
+                  exclude: newSetSmartExclude,
+                  onInclude: setNewSetSmartInclude,
+                  onExclude: setNewSetSmartExclude,
+                  overlap: newSetKeywordOverlap,
+                  matchCount: newSetSubscriptionMatchCount,
+                })}
               {newSetTarget === "filter" && (
                 <div className="field rule-smart-filters">
                   <p className="muted" style={{ margin: "0 0 8px", fontSize: 12 }}>
@@ -2880,6 +3332,7 @@ export function RulesPage({ embedded = false }: Props) {
                     (newSetKind === "remote" && !newSetUrl.trim()) ||
                     (newSetTarget === "node" &&
                       (nodes.length === 0 || newSetNodeIds.length === 0)) ||
+                    (newSetTarget === "subscription" && !newSetSubscriptionId.trim()) ||
                     newSetKeywordOverlap.length > 0
                   }
                 >
@@ -2993,6 +3446,7 @@ export function RulesPage({ embedded = false }: Props) {
                     { value: "block", label: t("rules.targetBlock") },
                     { value: "node", label: t("rules.strategyNode") },
                     { value: "smart", label: t("rules.strategyFilter") },
+                    { value: "subscription", label: t("rules.targetSubscriptionShort") },
                     { value: "chain", label: t("rules.targetChainShort") },
                   ]}
                 />
@@ -3210,6 +3664,30 @@ export function RulesPage({ embedded = false }: Props) {
                     )}
                   </div>
                 )}
+                {editSetRouteTarget === "subscription" && (
+                  <>
+                    {renderSubscriptionPicker(
+                      editSetSubscriptionId,
+                      setEditSetSubscriptionId,
+                      editSetTarget.subscription_name,
+                    )}
+                    <p className="route-target-params-empty">
+                      {t("rules.targetSubscriptionDesc")}
+                    </p>
+                    {/* Compound rule: once a subscription is picked, the
+                        keywords narrow inside it. */}
+                    {editSetSubscriptionId.trim() &&
+                      renderSubscriptionKeywords({
+                        include: editSetSmartInclude,
+                        exclude: editSetSmartExclude,
+                        onInclude: setEditSetSmartInclude,
+                        onExclude: setEditSetSmartExclude,
+                        overlap: editSetKeywordOverlap,
+                        matchCount: editSetSubscriptionMatchCount,
+                        sideBySide: true,
+                      })}
+                  </>
+                )}
               </div>
 
               <footer className="modal-footer">
@@ -3226,6 +3704,8 @@ export function RulesPage({ embedded = false }: Props) {
                     (!!editSetTarget.remote && !editSetUrl.trim()) ||
                     (editSetRouteTarget === "node" && editSetNodeIds.length === 0) ||
                     (editSetRouteTarget === "chain" && !editSetChainId.trim()) ||
+                    (editSetRouteTarget === "subscription" &&
+                      !editSetSubscriptionId.trim()) ||
                     editSetKeywordOverlap.length > 0
                   }
                 >

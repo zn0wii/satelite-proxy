@@ -872,7 +872,7 @@ pub async fn generate_singbox_config(
 ) -> Result<GenerateConfigResult, String> {
     let app_data_dir = state.app_data_dir.clone();
 
-    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains) = state
+    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions) = state
         .with_store(|store| {
             Ok((
                 store.enabled_nodes(),
@@ -882,6 +882,7 @@ pub async fn generate_singbox_config(
                 store.dns.clone(),
                 store.pools.clone(),
                 store.chains.clone(),
+                store.enabled_node_subscriptions(),
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -909,6 +910,7 @@ pub async fn generate_singbox_config(
             log_level: "info".into(),
             rules,
             rule_sets: remote_rule_sets,
+            node_subscriptions,
             pools,
             chains,
             tun_enabled: settings.tun_enabled,
@@ -1005,7 +1007,7 @@ pub fn get_active_config_path(state: State<'_, AppState>) -> Result<Option<Strin
 pub async fn preview_singbox_config(
     state: State<'_, AppState>,
 ) -> Result<GenerateConfigResult, String> {
-    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains) = state
+    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions) = state
         .with_store(|store| {
             Ok((
                 store.enabled_nodes(),
@@ -1015,6 +1017,7 @@ pub async fn preview_singbox_config(
                 store.dns.clone(),
                 store.pools.clone(),
                 store.chains.clone(),
+                store.enabled_node_subscriptions(),
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -1043,6 +1046,7 @@ pub async fn preview_singbox_config(
             log_level: "info".into(),
             rules,
             rule_sets: remote_rule_sets,
+            node_subscriptions,
             pools,
             chains,
             tun_enabled: settings.tun_enabled,

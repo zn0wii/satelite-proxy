@@ -14,16 +14,16 @@
 //! mihomo home dir — see `core::assets`).
 
 use crate::config::builder::{
-    clamp_rule_pin_to_set, effective_route_rules, filter_pool_tags, outbound_tag,
-    resolve_selected_tag, rule_set_is_empty_for_config, smart_pool_tags, BuildOptions,
+    clamp_rule_pin_to_set, effective_route_rules, outbound_tag, resolve_selected_tag,
+    rule_pool_tags, rule_set_is_empty_for_config, set_pool_tags, BuildOptions,
 };
 use crate::config::punycode::to_ascii_domain;
 use crate::config::server_dns::{mihomo_resolver_url, server_hostname};
 use crate::core::kind::CoreKind;
 use crate::domain::{
-    parse_dns_server_url, DnsAction, DomainMatcher, OutboundMode, Protocol, ProtocolConfig,
-    ProxyNode, Rule, RuleSet, RuleSetDnsStrategy, RuleSetStrategy, RuleTarget, RuleType, Transport,
-    DOMESTIC_DNS_POOL,
+    is_builtin_remote_id, parse_dns_server_url, DnsAction, DomainMatcher, OutboundMode, Protocol,
+    ProtocolConfig, ProxyNode, Rule, RuleSet, RuleSetDnsStrategy, RuleSetStrategy, RuleTarget,
+    RuleType, Transport, DOMESTIC_DNS_POOL,
 };
 use crate::error::{AppError, AppResult};
 use serde_yaml::{Mapping, Value as Yaml};
@@ -158,31 +158,30 @@ pub fn build_mihomo_config(
         groups.push(select_group(MAIN_GROUP, tags.clone(), Some(&selected_tag)));
     }
 
-    // Filter-strategy sets and explicit node-pool sets: whole set routes
-    // through a multi-node pool group (same shape as sing-box's whole-set
-    // selectors; the Xray equivalent is a filter balancer).
+    // Whole-set pools: Filter sets, explicit node-pool sets and subscription
+    // pools route the whole set through a multi-node pool group (same shape
+    // as sing-box's whole-set selectors; the Xray equivalent is a filter
+    // balancer). Local sets and the three builtin remote sets (geodata
+    // matchers) both apply; user-added .srs sets are skipped in
+    // `build_rules` and never reach a rule.
     let effective_rules = effective_route_rules(&opts.rule_sets, &opts.rules);
     let mut filter_group_tags: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    for set in opts.rule_sets.iter().filter(|s| {
-        s.enabled
-            && s.remote.is_none()
-            && (s.strategy == RuleSetStrategy::Filter || s.is_node_pool())
+    for set in opts.rule_sets.iter().filter(|set| {
+        set.enabled && (set.remote.is_none() || is_builtin_remote_id(&set.id)) && set.is_pool()
     }) {
-        if rule_set_is_empty_for_config(set) {
+        // Builtin remote sets match through geodata with no downloaded cache;
+        // a local set must hold at least one matchable rule.
+        if set.remote.is_none() && rule_set_is_empty_for_config(set) {
             continue;
         }
-        let pool = if set.is_node_pool() {
-            crate::config::explicit_set_pool_tags(set, &supported, &tags)
-        } else {
-            filter_pool_tags(&set.smart_include, &set.smart_exclude, &supported, &tags)
-        };
+        let pool = set_pool_tags(set, &supported, &tags, &opts.node_subscriptions);
         if pool.is_empty() {
             continue;
         }
         // Same shape as sing-box's filter-set selectors (`smart-<set id>`
         // via RuleSet::smart_set_outbound_tag): the app-side smart switch
-        // maintains these pools by PUT (a stand-in rule per Filter set),
+        // maintains these pools by PUT (a stand-in rule per pool set),
         // so they must be select groups under that exact tag.
         let group_tag = set.smart_set_outbound_tag();
         groups.push(select_group(
@@ -193,19 +192,20 @@ pub fn build_mihomo_config(
         filter_group_tags.insert(set.id.clone(), group_tag);
     }
 
-    // Per-RULE smart pools (target=Smart with keywords): select group per
-    // rule, like sing-box's smart selectors — the app-side smart switch
-    // PUTs its evaluated pick into them (`select_group_live_serialized`),
-    // and a url-test group would 400 every PUT (kernel racing and app-side
-    // evaluation would also fight). Default = the pool's best-latency
-    // member (smart_pool_tags orders by historical latency).
+    // Per-RULE pools (keyword-filtered `Smart` and subscription-scoped
+    // `Subscription` targets): select group per rule, like sing-box's smart
+    // selectors — the app-side smart switch PUTs its evaluated pick into
+    // them (`select_group_live_serialized`), and a url-test group would 400
+    // every PUT (kernel racing and app-side evaluation would also fight).
+    // Default = the pool's best-latency member (pool tags are ordered by
+    // historical latency).
     let mut smart_group_tags: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for rule in effective_rules
         .iter()
-        .filter(|r| r.enabled && r.target == RuleTarget::Smart && !r.payload.trim().is_empty())
+        .filter(|r| r.enabled && r.target.is_pool() && !r.payload.trim().is_empty())
     {
-        let pool = smart_pool_tags(rule, &supported, &tags);
+        let pool = rule_pool_tags(rule, &supported, &tags, &opts.node_subscriptions);
         if pool.is_empty() {
             continue;
         }
@@ -530,7 +530,7 @@ fn build_rules(
         } else {
             for set in opts.rule_sets.iter().filter(|s| s.enabled) {
                 if set.remote.is_some() {
-                    match builtin_remote_mihomo_rule(set, MAIN_GROUP) {
+                    match builtin_remote_mihomo_rule(set, MAIN_GROUP, filter_group_tags) {
                         Some(s) => rules.push(s),
                         None => crate::app_log::warn(
                             "mihomo_config",
@@ -543,7 +543,8 @@ fn build_rules(
                     continue;
                 }
                 // Local set: per rule, with the same whole-set clamping the
-                // sing-box path applies (Node pin / Filter pool / plain).
+                // sing-box path applies (Node pin / Filter pool / subscription
+                // pool / plain).
                 let mut sorted: Vec<Rule> = set
                     .rules
                     .iter()
@@ -551,8 +552,7 @@ fn build_rules(
                     .cloned()
                     .collect();
                 sorted.sort_by_key(|r| r.ord);
-                let filter_group = if set.strategy == RuleSetStrategy::Filter || set.is_node_pool()
-                {
+                let filter_group = if set.is_pool() {
                     filter_group_tags.get(&set.id).map(String::as_str)
                 } else {
                     None
@@ -564,6 +564,8 @@ fn build_rules(
                         rule.node_name = None;
                         rule.smart_include.clear();
                         rule.smart_exclude.clear();
+                        rule.subscription_id = None;
+                        rule.subscription_name = None;
                     } else {
                         clamp_rule_pin_to_set(set, &mut rule);
                     }
@@ -636,17 +638,17 @@ fn rule_to_mihomo(
     let Rule {
         target, node_id, ..
     } = rule;
-    // Node pins point straight at the node proxy; Smart rules with a
-    // non-empty keyword pool route through their per-rule url-test group;
-    // empty pools (and plain Proxy) fall back to the main group.
+    // Node pins point straight at the node proxy; per-rule pools (keyword /
+    // subscription) route through their own select group; empty pools (and
+    // plain Proxy) fall back to the main group.
     let target = match target {
         RuleTarget::Direct => "DIRECT".to_string(),
         RuleTarget::Block => "REJECT".to_string(),
         // Clash/mihomo has no `detour` chain concept — Chain routing is a
         // sing-box-only feature (see builder.rs). Degrade to the main group,
-        // same as an empty Smart pool.
+        // same as an empty pool.
         RuleTarget::Proxy | RuleTarget::Chain => main_target.to_string(),
-        RuleTarget::Smart => smart_group_tags
+        RuleTarget::Smart | RuleTarget::Subscription => smart_group_tags
             .get(&rule.id)
             .cloned()
             .unwrap_or_else(|| main_target.to_string()),
@@ -663,18 +665,26 @@ fn rule_to_mihomo(
 }
 
 /// Whole-set rule for a builtin remote set expressed via geodata matchers.
-fn builtin_remote_mihomo_rule(set: &RuleSet, main_target: &str) -> Option<String> {
+/// A whole-set pool (`filter_group_tags`) routes through its pool group.
+fn builtin_remote_mihomo_rule(
+    set: &RuleSet,
+    main_target: &str,
+    filter_group_tags: &std::collections::HashMap<String, String>,
+) -> Option<String> {
     let matcher = match set.id.as_str() {
         "system-geosite-cn" => "GEOSITE,cn",
         "system-geoip-cn" => "GEOIP,cn",
         "system-geolocation-not-cn" => "GEOSITE,geolocation-!cn",
         _ => return None,
     };
-    let target = match set.strategy {
-        RuleSetStrategy::Direct => "DIRECT",
-        RuleSetStrategy::Block => "REJECT",
-        _ => main_target,
-    };
+    let target = filter_group_tags.get(&set.id).map_or_else(
+        || match set.strategy {
+            RuleSetStrategy::Direct => "DIRECT",
+            RuleSetStrategy::Block => "REJECT",
+            _ => main_target,
+        },
+        String::as_str,
+    );
     Some(format!("{matcher},{target}"))
 }
 
@@ -795,8 +805,10 @@ fn build_dns(
             continue;
         }
         for rule in set.rules.iter().filter(|r| r.enabled) {
-            if set.strategy != RuleSetStrategy::Filter && !effective_ids.contains(rule.id.as_str())
-            {
+            // Whole-set pool sets are excluded from effective_rules upstream
+            // (they route via their pool group) but still classify DNS —
+            // same as the sing-box and Xray generators.
+            if !set.is_pool() && !effective_ids.contains(rule.id.as_str()) {
                 continue;
             }
             let payload = rule.payload.trim();
@@ -1477,6 +1489,7 @@ mod tests {
 
     fn default_opts() -> BuildOptions {
         BuildOptions {
+            node_subscriptions: std::collections::HashMap::new(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -2281,6 +2294,254 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
         assert_eq!(members[0].as_str(), Some(built.outbound_tags[0].as_str()));
     }
 
+    // ---- Subscription pools ------------------------------------------------
+
+    /// Node → subscription map over `(node, subscription)` pairs — what
+    /// `AppStore::enabled_node_subscriptions` hands the generator.
+    fn sub_map(entries: &[(&ProxyNode, &str)]) -> std::collections::HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(node, sub)| (node.id.clone(), sub.to_string()))
+            .collect()
+    }
+
+    /// A whole-set subscription pool over `sub-a`, shaped the way the store
+    /// writes one (`batch_set_rule_targets`).
+    fn subscription_set(name: &str, payload: &str) -> RuleSet {
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            payload.into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        rule.subscription_id = Some("sub-a".into());
+        let mut set = RuleSet::new_user(name, vec![rule]);
+        set.strategy = RuleSetStrategy::Subscription;
+        set.subscription_id = Some("sub-a".into());
+        set
+    }
+
+    /// `plain_node` on a server of its own. The plain fixture hashes the same
+    /// id for every node (same server + credentials), which collapses the
+    /// node → subscription map onto one key and trips the duplicate-id
+    /// rewrite above — the pool under test would be an artefact of both.
+    fn sub_node(name: &str, server: &str) -> ProxyNode {
+        let mut node = plain_node(name);
+        node.server = server.into();
+        node.with_computed_id()
+    }
+
+    fn pool_group<'a>(doc: &'a serde_yaml::Value, name: &str) -> &'a serde_yaml::Value {
+        doc["proxy-groups"]
+            .as_sequence()
+            .expect("groups")
+            .iter()
+            .find(|g| g["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("pool group {name}"))
+    }
+
+    #[test]
+    fn subscription_set_routes_through_subscription_pool_group() {
+        let a = sub_node("A-1", "a.example.com");
+        let b = sub_node("A-2", "b.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let set = subscription_set("sub", "stream.tv");
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set.clone()];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a"), (&c, "sub-b")]);
+        let built = build_mihomo_config(&[a, b, c], &opts).expect("build");
+        let doc = parse(&built);
+
+        // The rule targets the subscription pool group — `smart-<set id>`
+        // select, the same tag the smart switch PUTs into.
+        let stream_rule = rules_of(&doc)
+            .iter()
+            .find(|r| r.contains("stream.tv"))
+            .expect("stream.tv rule")
+            .clone();
+        assert_eq!(
+            stream_rule,
+            format!("DOMAIN-SUFFIX,stream.tv,{}", set.smart_set_outbound_tag())
+        );
+        let group = pool_group(&doc, &set.smart_set_outbound_tag());
+        assert_eq!(group["type"].as_str(), Some("select"));
+        // Members = exactly the subscription's nodes.
+        assert_eq!(
+            group["proxies"],
+            serde_yaml::Value::Sequence(vec![
+                serde_yaml::Value::String(built.outbound_tags[0].clone()),
+                serde_yaml::Value::String(built.outbound_tags[1].clone()),
+            ])
+        );
+    }
+
+    #[test]
+    fn subscription_set_with_empty_pool_falls_back_to_main_group() {
+        // Subscription disabled → absent from the node → subscription map.
+        let a = plain_node("A-1");
+        let set = subscription_set("sub", "stream.tv");
+        let group = set.smart_set_outbound_tag();
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set];
+        let built = build_mihomo_config(&[a], &opts).expect("build");
+        let doc = parse(&built);
+        let stream_rule = rules_of(&doc)
+            .into_iter()
+            .find(|r| r.contains("stream.tv"))
+            .unwrap();
+        assert_eq!(stream_rule, "DOMAIN-SUFFIX,stream.tv,proxy");
+        // No dead group for an empty pool.
+        assert!(groups_of(&doc)
+            .iter()
+            .all(|g| g["name"].as_str() != Some(group.as_str())));
+    }
+
+    #[test]
+    fn builtin_remote_set_routes_through_its_whole_set_pool_group() {
+        use crate::domain::{build_builtin_remote_set, BUILTIN_REMOTE_RULE_SETS};
+        // The bundled remote sets match via geodata and need no .srs cache —
+        // their whole-set pool still applies.
+        let a = sub_node("A-1", "a.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let mut opts = default_opts();
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&c, "sub-b")]);
+
+        let mut set = build_builtin_remote_set(&BUILTIN_REMOTE_RULE_SETS[0]);
+        set.strategy = RuleSetStrategy::Subscription;
+        set.subscription_id = Some("sub-b".into());
+        opts.rule_sets = vec![set.clone()];
+        let built = build_mihomo_config(&[a.clone(), c.clone()], &opts).expect("build");
+        let doc = parse(&built);
+        assert!(rules_of(&doc).contains(&format!(
+            "GEOSITE,geolocation-!cn,{}",
+            set.smart_set_outbound_tag()
+        )));
+        let group = pool_group(&doc, &set.smart_set_outbound_tag());
+        assert_eq!(group["type"].as_str(), Some("select"));
+        assert_eq!(
+            group["proxies"],
+            serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                built.outbound_tags[1].clone()
+            )])
+        );
+
+        // Keyword pools on a builtin remote set ride the same path.
+        let mut filter = build_builtin_remote_set(&BUILTIN_REMOTE_RULE_SETS[0]);
+        filter.strategy = RuleSetStrategy::Filter;
+        filter.smart_include = vec!["A-".into()];
+        opts.rule_sets = vec![filter.clone()];
+        let built = build_mihomo_config(&[a.clone(), c.clone()], &opts).expect("build");
+        assert!(rules_of(&parse(&built)).contains(&format!(
+            "GEOSITE,geolocation-!cn,{}",
+            filter.smart_set_outbound_tag()
+        )));
+
+        // Plain strategies are untouched: Direct keeps DIRECT.
+        let mut direct = build_builtin_remote_set(&BUILTIN_REMOTE_RULE_SETS[0]);
+        direct.strategy = RuleSetStrategy::Direct;
+        opts.rule_sets = vec![direct];
+        let built = build_mihomo_config(&[a, c], &opts).expect("build");
+        assert!(rules_of(&parse(&built)).contains(&"GEOSITE,geolocation-!cn,DIRECT".to_string()));
+    }
+
+    #[test]
+    fn per_rule_subscription_pool_routes_through_own_group() {
+        let a = sub_node("A-1", "a.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        rule.subscription_id = Some("sub-b".into());
+        let mut set = RuleSet::new_user("mixed", vec![rule.clone()]);
+        set.strategy = RuleSetStrategy::Smart;
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&c, "sub-b")]);
+        let built = build_mihomo_config(&[a, c], &opts).expect("build");
+        let doc = parse(&built);
+        assert!(rules_of(&doc).contains(&format!(
+            "DOMAIN-SUFFIX,tv.com,{}",
+            rule.smart_outbound_tag()
+        )));
+        let group = pool_group(&doc, &rule.smart_outbound_tag());
+        assert_eq!(group["type"].as_str(), Some("select"));
+        assert_eq!(
+            group["proxies"],
+            serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                built.outbound_tags[1].clone()
+            )])
+        );
+    }
+
+    #[test]
+    fn compound_subscription_set_routes_through_the_narrowed_group() {
+        // Subscription + whitelist: A-1 / A-2 in sub-a, B-1 in sub-b; the
+        // whitelist keeps a single member of sub-a.
+        let a = sub_node("A-1", "a.example.com");
+        let b = sub_node("A-2", "b.example.com");
+        let c = sub_node("B-1", "c.example.com");
+        let mut set = subscription_set("sub", "stream.tv");
+        set.smart_include = vec!["A-2".into()];
+        let group = set.smart_set_outbound_tag();
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set.clone()];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a"), (&c, "sub-b")]);
+        let built = build_mihomo_config(&[a.clone(), b.clone(), c.clone()], &opts).expect("build");
+        let doc = parse(&built);
+        assert!(rules_of(&doc).contains(&format!("DOMAIN-SUFFIX,stream.tv,{group}")));
+        assert_eq!(
+            pool_group(&doc, &group)["proxies"],
+            serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                built.outbound_tags[1].clone()
+            )])
+        );
+
+        // Nothing in the subscription matches the keywords → no group, the
+        // rule falls back to the main group.
+        set.smart_include = vec!["B-".into()];
+        opts.rule_sets = vec![set];
+        let built = build_mihomo_config(&[a, b, c], &opts).expect("build");
+        let doc = parse(&built);
+        assert!(rules_of(&doc).contains(&"DOMAIN-SUFFIX,stream.tv,proxy".to_string()));
+        assert!(groups_of(&doc)
+            .iter()
+            .all(|g| g["name"].as_str() != Some(group.as_str())));
+    }
+
+    #[test]
+    fn per_rule_compound_pool_routes_through_own_group() {
+        let a = sub_node("A-1", "a.example.com");
+        let b = sub_node("A-2", "b.example.com");
+        let mut rule = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        rule.subscription_id = Some("sub-a".into());
+        rule.smart_include = vec!["A-2".into()];
+        let mut set = RuleSet::new_user("mixed", vec![rule.clone()]);
+        set.strategy = RuleSetStrategy::Smart;
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a")]);
+        let built = build_mihomo_config(&[a, b], &opts).expect("build");
+        let doc = parse(&built);
+        assert!(rules_of(&doc).contains(&format!(
+            "DOMAIN-SUFFIX,tv.com,{}",
+            rule.smart_outbound_tag()
+        )));
+        assert_eq!(
+            pool_group(&doc, &rule.smart_outbound_tag())["proxies"],
+            serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(
+                built.outbound_tags[1].clone()
+            )])
+        );
+    }
+
     #[test]
     fn per_rule_smart_pool_routes_through_own_group() {
         let a = plain_node("香港-01");
@@ -2732,6 +2993,93 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
 
         crate::core::manager::CoreManager::check_config(CoreKind::Mihomo, &bin, &config)
             .expect("mihomo -t accepts the generated config");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// Subscription pools against the real core: a whole-set pool and a
+    /// per-rule pool inside a Mixed set, both as `smart-*` select groups.
+    /// `cargo test --lib config::mihomo::tests::live_subscription_pool_config_validates -- --ignored`
+    #[test]
+    #[ignore = "needs the bundled dev mihomo binary"]
+    fn live_subscription_pool_config_validates() {
+        let bin = crate::core::find_bundled_core(None, CoreKind::Mihomo)
+            .expect("bundled mihomo binary — run the fetch-bundled-mihomo script");
+        // Loopback servers, one port per node so the computed ids stay apart.
+        let pool_node = |name: &str, port: u16| {
+            let mut node = plain_node(name);
+            node.server = "127.0.0.1".into();
+            node.port = port;
+            node.with_computed_id()
+        };
+        let a = pool_node("A-1", 443);
+        let b = pool_node("A-2", 8443);
+        let c = pool_node("B-1", 9443);
+        let mut per_rule = Rule::new(
+            RuleType::DomainSuffix,
+            "tv.com".into(),
+            RuleTarget::Subscription,
+            10,
+        );
+        per_rule.subscription_id = Some("sub-b".into());
+        let mut mixed = RuleSet::new_user("mixed", vec![per_rule.clone()]);
+        mixed.strategy = RuleSetStrategy::Smart;
+        // The whole-set pool is keyword-narrowed (compound subscription +
+        // whitelist).
+        let mut set = subscription_set("sub", "stream.tv");
+        set.smart_include = vec!["A-".into()];
+        let whole_set = set.smart_set_outbound_tag();
+        // A builtin remote set (geodata matcher) rides the same path.
+        let mut builtin =
+            crate::domain::build_builtin_remote_set(&crate::domain::BUILTIN_REMOTE_RULE_SETS[0]);
+        builtin.strategy = RuleSetStrategy::Subscription;
+        builtin.subscription_id = Some("sub-a".into());
+        let builtin_group = builtin.smart_set_outbound_tag();
+        let mut opts = default_opts();
+        opts.rule_sets = vec![set, mixed, builtin];
+        opts.node_subscriptions = sub_map(&[(&a, "sub-a"), (&b, "sub-a"), (&c, "sub-b")]);
+        let built = build_mihomo_config(&[a, b, c], &opts).expect("build");
+        let doc = parse(&built);
+        // Both pool groups exist (pool_group panics on a missing one).
+        assert_eq!(
+            pool_group(&doc, &whole_set)["type"].as_str(),
+            Some("select")
+        );
+        assert_eq!(
+            pool_group(&doc, &per_rule.smart_outbound_tag())["type"].as_str(),
+            Some("select")
+        );
+        assert!(rules_of(&doc).contains(&format!("GEOSITE,geolocation-!cn,{builtin_group}")));
+        assert_eq!(
+            pool_group(&doc, &builtin_group)["type"].as_str(),
+            Some("select")
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "satelite-mihomo-subpool-live-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_dir = tmp.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = config_dir.join("active.yaml");
+        std::fs::write(&config, &built.yaml).unwrap();
+        // Stage the bundled geodata pair like the app does, so the check
+        // never depends on mihomo's own auto-download.
+        let home = tmp.join("mihomo");
+        let _ = std::fs::create_dir_all(&home);
+        if let Some(parent) = bin.parent() {
+            for file in ["Country.mmdb", "GeoSite.dat"] {
+                let src = parent.join("mihomo-geodata").join(file);
+                if src.is_file() {
+                    let _ = std::fs::copy(&src, home.join(file));
+                }
+            }
+        }
+
+        crate::core::manager::CoreManager::check_config(CoreKind::Mihomo, &bin, &config)
+            .expect("mihomo -t accepts the subscription pools");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

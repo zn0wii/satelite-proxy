@@ -66,6 +66,7 @@ const en = {
   "dashboard.stop": "Stop",
   "dashboard.retry": "Retry",
   "dashboard.switchNode": "Switch node",
+  "dashboard.currentNodeSub": "Subscription: {name}",
   "dashboard.disconnected": "Disconnected",
   "dashboard.customMode": "Custom mode:{name}",
   "dashboard.pickConfig": "Choose config",
@@ -540,6 +541,12 @@ const en = {
   "nodes.viewAria": "View",
   "nodes.viewList": "List",
   "nodes.viewGrid": "Grid",
+  "nodes.locateCurrent": "Locate current",
+  "nodes.locateCurrentHint":
+    "Scroll to the node in use and highlight it — clears the search and favorites filter",
+  "nodes.locateNone": "No node is selected",
+  "nodes.locateNotFound":
+    "The node in use isn't in this list — its subscription may be disabled or still refreshing",
 
   // traffic (active + closed)
   "traffic.title": "Connections",
@@ -770,6 +777,31 @@ const en = {
   "rules.strategySmart": "Mixed",
   "rules.strategyNode": "Specified",
   "rules.strategyFilter": "Filtered",
+  "rules.strategySubscription": "Subscription",
+  "rules.targetSubscription": "Subscription nodes",
+  "rules.targetSubscriptionShort": "Subscription",
+  "rules.pickSubscription": "Subscription",
+  "rules.needSubscription": "Select a subscription",
+  "rules.noSubscriptions":
+    "No node subscriptions yet — import one on the Config page first",
+  "rules.subscriptionDisabledTag": "not enabled",
+  "rules.subscriptionStaleHint":
+    "The subscription is gone (deleted). Falls back to PROXY until you re-select.",
+  "rules.subscriptionStaleLabel": "missing · was “{name}”",
+  "rules.subscriptionLabel": "Subscription · {name}",
+  "rules.subscriptionMissing": "subscription missing",
+  "rules.subscriptionMatchCount": "{n} nodes of this subscription take part",
+  "rules.subscriptionKeywordsHint":
+    "Optional: narrow further by keywords inside this subscription (leave empty = every node of it)",
+  "rules.subscriptionFilteredMatchCount":
+    "{n} nodes of this subscription remain after the keyword filters",
+  "rules.subscriptionDisabledHint":
+    "This subscription is not enabled, so none of its nodes are in the running config — the set falls back to PROXY until you enable it on the Config page.",
+  "rules.createSetSubscriptionHint":
+    "The whole set routes only through the nodes of the subscription picked above (best node auto-picked by probes).",
+  "rules.editorSubscriptionInheritHint": "Uses the whole-set subscription pool: {name}",
+  "rules.targetSubscriptionDesc":
+    "All traffic matching this set is sent only through the nodes of one subscription.",
   "rules.createSetNodeHint":
     "The whole set routes through the node picked above; the set label shows “Specified”.",
   "rules.createSetFilterHint":
@@ -1218,6 +1250,7 @@ const zh: Record<MessageKey, string> = {
   "dashboard.stop": "停止代理",
   "dashboard.retry": "重试",
   "dashboard.switchNode": "切换节点",
+  "dashboard.currentNodeSub": "订阅：{name}",
   "dashboard.disconnected": "未连接",
   "dashboard.customMode": "自配置模式:{name}",
   "dashboard.pickConfig": "指定配置",
@@ -1676,6 +1709,10 @@ const zh: Record<MessageKey, string> = {
   "nodes.viewAria": "视图",
   "nodes.viewList": "列表",
   "nodes.viewGrid": "网格",
+  "nodes.locateCurrent": "定位当前节点",
+  "nodes.locateCurrentHint": "滚动到正在使用的节点并高亮——会清除搜索和「仅收藏」筛选",
+  "nodes.locateNone": "当前没有选中节点",
+  "nodes.locateNotFound": "正在使用的节点不在列表中——它所属的订阅可能已停用或正在刷新",
 
   "traffic.title": "连接",
   "traffic.desc": "连接中与已关闭的连接记录",
@@ -1895,6 +1932,26 @@ const zh: Record<MessageKey, string> = {
   "rules.strategySmart": "混合",
   "rules.strategyNode": "指定",
   "rules.strategyFilter": "过滤",
+  "rules.strategySubscription": "订阅",
+  "rules.targetSubscription": "订阅节点",
+  "rules.targetSubscriptionShort": "订阅",
+  "rules.pickSubscription": "订阅",
+  "rules.needSubscription": "请选择订阅",
+  "rules.noSubscriptions": "暂无节点订阅，请先在「配置」页导入",
+  "rules.subscriptionDisabledTag": "未启用",
+  "rules.subscriptionStaleHint": "指定的订阅已不存在（已删除）。当前回退到 PROXY，请重新选择。",
+  "rules.subscriptionStaleLabel": "失效 · 曾用「{name}」",
+  "rules.subscriptionLabel": "订阅 · {name}",
+  "rules.subscriptionMissing": "订阅已失效",
+  "rules.subscriptionMatchCount": "该订阅有 {n} 个节点参与",
+  "rules.subscriptionKeywordsHint":
+    "可选：只在该订阅的节点内再按关键词筛选（留空 = 该订阅的全部节点）",
+  "rules.subscriptionFilteredMatchCount": "关键词筛选后该订阅有 {n} 个节点参与",
+  "rules.subscriptionDisabledHint":
+    "该订阅当前未启用，它的节点不在运行配置里——规则会回落到 PROXY，启用后自动生效（多订阅需在「配置」页开启 Mix）。",
+  "rules.createSetSubscriptionHint": "整组流量只经上面所选订阅的节点转发（节点由智能探测自动挑选）。",
+  "rules.editorSubscriptionInheritHint": "沿用整组的订阅池：{name}",
+  "rules.targetSubscriptionDesc": "匹配此规则集的全部流量将只通过某一个订阅下的节点转发。",
   "rules.createSetNodeHint":
     "整组规则都路由到上方选定的节点，规则集类型显示为「指定」。",
   "rules.createSetFilterHint":
